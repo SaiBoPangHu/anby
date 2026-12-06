@@ -6,31 +6,14 @@ using System.Reflection;
 
 namespace AnbyPet
 {
-    internal enum BurgerStage
-    {
-        Waiting,
-        Empty,
-        Bite,
-        Half,
-        Large,
-        Full
-    }
-
     internal static class PetArtwork
     {
         private const int CanvasSize = 1254;
+        private const double MinimumBurgerScale = 0.20;
+        private const double WaitingBurgerScale = 0.78;
         private static readonly Rectangle BurgerSource = Rectangle.FromLTRB(348, 700, 640, 997);
 
-        internal static BurgerStage Stage(double? percent)
-        {
-            if (!percent.HasValue) return BurgerStage.Waiting;
-            if (percent <= 0) return BurgerStage.Empty;
-            if (percent < 25) return BurgerStage.Bite;
-            if (percent < 50) return BurgerStage.Half;
-            return percent < 75 ? BurgerStage.Large : BurgerStage.Full;
-        }
-
-        internal static Bitmap Render(int edge, BurgerStage stage)
+        internal static Bitmap Render(int edge, double? percent)
         {
             var result = new Bitmap(edge, edge, PixelFormat.Format32bppPArgb);
             try
@@ -38,13 +21,19 @@ namespace AnbyPet
                 using (var graphics = Graphics.FromImage(result))
                 {
                     graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    string resource = stage == BurgerStage.Full ? "AnbyPet.PetFull.png" : "AnbyPet.PetEmpty.png";
+                    bool full = percent >= 100;
+                    string resource = full ? "AnbyPet.PetFull.png" : "AnbyPet.PetEmpty.png";
                     using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource))
                     using (var sprite = Image.FromStream(stream))
                         graphics.DrawImage(sprite, new Rectangle(0, 0, edge, edge));
 
-                    if (stage != BurgerStage.Full && stage != BurgerStage.Empty)
-                        DrawBurger(graphics, edge, stage);
+                    if (!full && (!percent.HasValue || percent > 0))
+                    {
+                        double fraction = percent.HasValue
+                            ? MinimumBurgerScale + (1 - MinimumBurgerScale) * percent.Value / 100
+                            : WaitingBurgerScale;
+                        DrawBurger(graphics, edge, fraction, !percent.HasValue);
+                    }
                 }
                 return result;
             }
@@ -55,21 +44,15 @@ namespace AnbyPet
             }
         }
 
-        private static void DrawBurger(Graphics graphics, int edge, BurgerStage stage)
+        private static void DrawBurger(Graphics graphics, int edge, double fraction, bool waiting)
         {
-            double fraction;
-            switch (stage)
-            {
-                case BurgerStage.Bite: fraction = 0.38; break;
-                case BurgerStage.Half: fraction = 0.62; break;
-                case BurgerStage.Large: fraction = 0.81; break;
-                default: fraction = 0.78; break;
-            }
             double scale = (double)edge / CanvasSize;
             int width = Math.Max(1, (int)Math.Round(BurgerSource.Width * scale * fraction));
             int height = Math.Max(1, (int)Math.Round(BurgerSource.Height * scale * fraction));
-            var bounds = new Rectangle((int)Math.Round(494 * scale - width / 2.0),
-                (int)Math.Round(868 * scale - height / 2.0), width, height);
+            var bounds = new Rectangle(
+                (int)Math.Round((BurgerSource.Left + BurgerSource.Width / 2.0) * scale - width / 2.0),
+                (int)Math.Round((BurgerSource.Top + BurgerSource.Height / 2.0) * scale - height / 2.0),
+                width, height);
 
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("AnbyPet.PetFull.png"))
             using (var sprite = Image.FromStream(stream))
@@ -83,7 +66,7 @@ namespace AnbyPet
                     cutout.SetClip(outline);
                     cutout.DrawImageUnscaled(sprite, 0, 0);
                 }
-                if (stage == BurgerStage.Waiting)
+                if (waiting)
                 {
                     attributes.SetColorMatrix(new ColorMatrix(new[]
                     {

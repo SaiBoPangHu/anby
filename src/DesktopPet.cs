@@ -1,5 +1,4 @@
 using System;
-using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -12,21 +11,23 @@ namespace AnbyPet
 {
     internal sealed class DesktopPet : Form
     {
-        private static readonly Size BaseSize = new Size(210, 258);
-        private readonly Action showDetails;
-        private readonly ContextMenuStrip quotaMenu = new ContextMenuStrip { ShowImageMargin = false };
+        private static readonly Size BaseSize = new Size(210, 236);
+        private readonly Action<PetDisplays.Display> showDetails;
         private Rectangle? returnBounds;
         private Rectangle destinationArea, destinationObstacle;
         private Point? mouseDown;
         private PetQuotaDisplay quotas;
-        private string timeText = "", metricsText = "";
-        private BurgerStage stage, cachedStage;
+        private AiTaskRow[] taskRows = AiTaskMonitor.InitialRows;
+        private string timeText = "", fpsText = "";
+        private double? burgerPercent, cachedBurgerPercent;
         private Bitmap cachedArt;
         private QuotaPopup quotaPopup;
         private bool quotaPinned, hoverDismissed;
         private bool dragging, drawingSprite;
 
-        internal DesktopPet(Action showDetails)
+        internal event EventHandler PlacementChanged;
+
+        internal DesktopPet(Action<PetDisplays.Display> showDetails)
         {
             this.showDetails = showDetails;
             Text = "安比";
@@ -36,8 +37,6 @@ namespace AnbyPet
             TopMost = true;
             AutoScaleMode = AutoScaleMode.None;
             ClientSize = BaseSize;
-            ContextMenuStrip = quotaMenu;
-            quotaMenu.Opening += OpenQuotaMenu;
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -70,42 +69,24 @@ namespace AnbyPet
             var now = DateTimeOffset.Now;
             var lastQuota = quotas;
             quotas = new PetQuotaDisplay(readings, now);
+            bool taskStatusChanged = !taskRows.SequenceEqual(readings.TaskRows);
+            taskRows = readings.TaskRows;
             if (quotaPopup != null && quotaPopup.Visible &&
-                (lastQuota == null || !lastQuota.FiveHourRows.SequenceEqual(quotas.FiveHourRows)))
+                (taskStatusChanged || lastQuota == null || !lastQuota.FiveHourRows.SequenceEqual(quotas.FiveHourRows)))
                 ShowQuotaHint();
 
-            var nextStage = PetArtwork.Stage(quotas.BurgerPercent);
+            var nextBurgerPercent = quotas.BurgerPercent;
             string time = now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             string fps = readings.Fps.HasValue ? Board.FrameRate(readings.Fps) : "FPS —";
-            string metrics = "CPU " + Board.Percentage(readings.Cpu) + "   GPU " + Board.Percentage(readings.GpuLoad) + "   " + fps;
-            bool changed = stage != nextStage || timeText != time || metricsText != metrics;
-            stage = nextStage;
+            bool changed = burgerPercent != nextBurgerPercent || timeText != time || fpsText != fps;
+            burgerPercent = nextBurgerPercent;
             timeText = time;
-            metricsText = metrics;
+            fpsText = fps;
             if (Visible && changed)
             {
                 using (PetDisplays.PhysicalCoordinates.Enter())
                     DrawSprite(PetDisplays.WindowBounds(Handle));
             }
-        }
-
-        private void OpenQuotaMenu(object sender, CancelEventArgs e)
-        {
-            CloseQuotaHint();
-            hoverDismissed = true;
-            for (int index = quotaMenu.Items.Count - 1; index >= 0; index--)
-            {
-                var item = quotaMenu.Items[index];
-                quotaMenu.Items.RemoveAt(index);
-                item.Dispose();
-            }
-            quotaMenu.Items.Add(new ToolStripLabel("周额度"));
-            if (quotas != null)
-                foreach (var row in quotas.WeekRows) quotaMenu.Items.Add(new ToolStripLabel(row));
-            quotaMenu.Items.Add(new ToolStripSeparator());
-            quotaMenu.Items.Add("打开监测面板", null, delegate { showDetails(); });
-            quotaMenu.Items.Add("隐藏安比", null, delegate { Hide(); });
-            e.Cancel = false;
         }
 
         internal void PlaceForFullscreen(PetDisplays.Display secondary, Rectangle occupied)
@@ -167,12 +148,12 @@ namespace AnbyPet
             try
             {
                 int edge = Math.Min(bounds.Width, bounds.Height);
-                if (cachedArt == null || cachedArt.Width != edge || cachedStage != stage)
+                if (cachedArt == null || cachedArt.Width != edge || cachedBurgerPercent != burgerPercent)
                 {
-                    var next = PetArtwork.Render(edge, stage);
+                    var next = PetArtwork.Render(edge, burgerPercent);
                     if (cachedArt != null) cachedArt.Dispose();
                     cachedArt = next;
-                    cachedStage = stage;
+                    cachedBurgerPercent = burgerPercent;
                 }
                 using (var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb))
                 {
@@ -204,31 +185,38 @@ namespace AnbyPet
 
         private void DrawReadout(Graphics paint, Size size, int edge)
         {
-            if (size.Height <= edge) return;
-            double scale = (double)edge / BaseSize.Width;
-            float lineWidth = Math.Max(1f, (float)(2.6 * scale));
-            float timeBand = (float)(26 * scale);
+            float scale = (float)edge / BaseSize.Width;
+            float rowHeight = size.Height - edge - 6 * scale;
+            if (rowHeight <= 0) return;
+            float fpsWidth = 61 * scale, clockWidth = 90 * scale, gap = 11 * scale;
+            float left = (size.Width - fpsWidth - gap - clockWidth) / 2;
+            var fpsCell = new RectangleF(left, edge, fpsWidth, rowHeight);
+            var clockCell = new RectangleF(fpsCell.Right + gap, edge, clockWidth, rowHeight);
             paint.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            using (var stroke = new Pen(Color.FromArgb(230, 24, 25, 29), lineWidth) { LineJoin = LineJoin.Round })
+            using (var format = StringFormat.GenericTypographic)
+            using (var stroke = new Pen(Color.FromArgb(230, 24, 25, 29), Math.Max(1f, 2.3f * scale)) { LineJoin = LineJoin.Round })
             using (var words = new SolidBrush(Color.FromArgb(249, 250, 255)))
             using (var clockFamily = FontFamily.GenericMonospace)
-            using (var metricFamily = FontFamily.GenericSansSerif)
+            using (var fpsFamily = FontFamily.GenericSansSerif)
             {
-                DrawOutlined(paint, timeText, clockFamily, (float)(21 * scale),
-                    new RectangleF(0, edge, size.Width, timeBand), format, stroke, words);
-                DrawOutlined(paint, metricsText, metricFamily, (float)(12 * scale),
-                    new RectangleF(0, edge + timeBand, size.Width, size.Height - edge - timeBand), format, stroke, words);
+                DrawOutlined(paint, fpsText, fpsFamily, 13 * scale, fpsCell, true, format, stroke, words);
+                DrawOutlined(paint, timeText, clockFamily, 18 * scale, clockCell, false, format, stroke, words);
             }
         }
 
         private static void DrawOutlined(Graphics paint, string text, FontFamily font, float size,
-            RectangleF area, StringFormat format, Pen stroke, Brush fill)
+            RectangleF area, bool alignRight, StringFormat format, Pen stroke, Brush fill)
         {
-            if (text.Length == 0 || area.Height <= 0) return;
+            if (text.Length == 0) return;
             using (var outline = new GraphicsPath())
             {
-                outline.AddString(text, font, (int)FontStyle.Bold, size, area, format);
+                outline.AddString(text, font, (int)FontStyle.Bold, size, PointF.Empty, format);
+                var ink = outline.GetBounds();
+                if (ink.IsEmpty) return;
+                float fit = Math.Min(1f, Math.Min(area.Width / ink.Width, area.Height / ink.Height));
+                float x = alignRight ? area.Right - ink.Right * fit : area.Left - ink.Left * fit;
+                float y = area.Bottom - ink.Bottom * fit;
+                using (var position = new Matrix(fit, 0, 0, fit, x, y)) outline.Transform(position);
                 paint.DrawPath(stroke, outline);
                 paint.FillPath(fill, outline);
             }
@@ -243,7 +231,7 @@ namespace AnbyPet
         protected override void OnMouseHover(EventArgs e)
         {
             base.OnMouseHover(e);
-            if (!hoverDismissed && !dragging && !quotaMenu.Visible && !mouseDown.HasValue)
+            if (!hoverDismissed && !dragging && !mouseDown.HasValue)
                 ShowQuotaHint();
         }
 
@@ -274,6 +262,15 @@ namespace AnbyPet
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Right && !dragging && ClientRectangle.Contains(e.Location))
+            {
+                PetDisplays.Display display;
+                using (PetDisplays.PhysicalCoordinates.Enter())
+                    display = PetDisplays.ForBounds(PetDisplays.WindowBounds(Handle));
+                hoverDismissed = true;
+                showDetails(display);
+                return;
+            }
             if (e.Button != MouseButtons.Left || !mouseDown.HasValue) return;
             mouseDown = null;
             if (!ClientRectangle.Contains(e.Location)) return;
@@ -298,15 +295,32 @@ namespace AnbyPet
                 var display = PetDisplays.ForBounds(bounds);
                 if (display.Handle == IntPtr.Zero || bounds.IsEmpty) return;
                 if (quotaPopup == null) quotaPopup = new QuotaPopup();
+                var before = TaskNoticeObstacle;
                 quotaPopup.ShowNear(this, bounds, display.WorkArea, (double)bounds.Width / BaseSize.Width,
-                    quotas.FiveHourRows, quotaPinned);
+                    taskRows, quotas.FiveHourRows, quotaPinned);
+                if (TaskNoticeObstacle != before) NotifyPlacementChanged();
             }
+        }
+
+        internal Rectangle TaskNoticeObstacle
+        {
+            get { return quotaPopup != null && quotaPopup.Visible ? PetDisplays.WindowBounds(quotaPopup.Handle) : Rectangle.Empty; }
         }
 
         internal void CloseQuotaHint()
         {
             quotaPinned = false;
-            if (quotaPopup != null && quotaPopup.Visible) quotaPopup.Hide();
+            if (quotaPopup != null && quotaPopup.Visible)
+            {
+                quotaPopup.Hide();
+                NotifyPlacementChanged();
+            }
+        }
+
+        private void NotifyPlacementChanged()
+        {
+            var handler = PlacementChanged;
+            if (handler != null) handler(this, EventArgs.Empty);
         }
 
         protected override void OnVisibleChanged(EventArgs e)
@@ -318,14 +332,18 @@ namespace AnbyPet
                 mouseDown = null;
             }
             base.OnVisibleChanged(e);
+            NotifyPlacementChanged();
         }
 
         protected override void OnLocationChanged(EventArgs e)
         {
             base.OnLocationChanged(e);
-            if (quotaPopup == null || !quotaPopup.Visible) return;
-            if (quotaPinned) ShowQuotaHint();
-            else CloseQuotaHint();
+            if (quotaPopup != null && quotaPopup.Visible)
+            {
+                if (quotaPinned) ShowQuotaHint();
+                else CloseQuotaHint();
+            }
+            NotifyPlacementChanged();
         }
 
         protected override void Dispose(bool disposing)
@@ -333,7 +351,6 @@ namespace AnbyPet
             if (disposing)
             {
                 if (quotaPopup != null) quotaPopup.Dispose();
-                quotaMenu.Dispose();
                 if (cachedArt != null) cachedArt.Dispose();
             }
             base.Dispose(disposing);
@@ -342,13 +359,16 @@ namespace AnbyPet
         private sealed class QuotaPopup : Form
         {
             private const int HeaderHeight = 38;
+            private const int TaskLineHeight = 25;
+            private const int QuotaHeadingHeight = 30;
+            private AiTaskRow[] tasks = AiTaskMonitor.InitialRows;
             private FiveHourQuota[] rows = new FiveHourQuota[0];
             private double scale = 1;
             private bool pinned;
 
             internal QuotaPopup()
             {
-                Text = "5 小时额度";
+                Text = "安比任务与额度";
                 FormBorderStyle = FormBorderStyle.None;
                 StartPosition = FormStartPosition.Manual;
                 ShowInTaskbar = false;
@@ -372,15 +392,18 @@ namespace AnbyPet
             }
 
             internal void ShowNear(Form owner, Rectangle ownerBounds, Rectangle work, double newScale,
-                FiveHourQuota[] values, bool fixedOpen)
+                AiTaskRow[] taskValues, FiveHourQuota[] values, bool fixedOpen)
             {
                 bool scaleChanged = scale != newScale;
                 scale = newScale;
+                tasks = taskValues;
                 rows = values;
                 pinned = fixedOpen;
-                AccessibleDescription = string.Join("\n", rows.Select(row => row.Name + " " + row.Remaining + " " + row.Note));
+                AccessibleDescription = string.Join("\n", tasks.Select(task => task.Name + " " + task.Status)
+                    .Concat(rows.Select(row => row.Name + " " + row.Remaining + " " + row.Note)));
                 int gap = Pixels(8);
-                int height = Pixels(HeaderHeight) + rows.Sum(row => Pixels(RowHeight(row))) + Pixels(9);
+                int height = Pixels(HeaderHeight) + tasks.Length * Pixels(TaskLineHeight) + Pixels(QuotaHeadingHeight) +
+                    rows.Sum(row => Pixels(RowHeight(row))) + Pixels(9);
                 var size = new Size(Math.Min(Pixels(288), work.Width), Math.Min(height, work.Height));
                 if (scaleChanged || size != Size || Region == null)
                 {
@@ -426,11 +449,23 @@ namespace AnbyPet
                     paint.DrawPath(border, outline);
                     paint.FillRectangle(accent, side, Pixels(13), Pixels(3), Pixels(12));
                     var header = new Rectangle(side + Pixels(10), 0, width - Pixels(10), Pixels(HeaderHeight));
-                    Board.Draw(paint, Text, title, Board.Ink, header);
+                    Board.Draw(paint, "任务状态", title, Board.Ink, header);
                     if (pinned) Board.Draw(paint, "已固定", note, Board.Muted, header, true);
                     paint.DrawLine(border, side, Pixels(HeaderHeight) - 1, side + width, Pixels(HeaderHeight) - 1);
 
                     int top = Pixels(HeaderHeight);
+                    foreach (var task in tasks)
+                    {
+                        int line = Pixels(TaskLineHeight);
+                        var taskArea = new Rectangle(side, top, width, line);
+                        Board.Draw(paint, task.Name, name, Board.Ink, taskArea);
+                        Board.Draw(paint, task.Status, name,
+                            task.Attention ? Board.Amber : task.Active ? Board.Lime : Board.Muted, taskArea, true);
+                        top += line;
+                    }
+                    paint.DrawLine(border, side, top, side + width, top);
+                    Board.Draw(paint, "5 小时额度", title, Board.Ink, new Rectangle(side, top, width, Pixels(QuotaHeadingHeight)));
+                    top += Pixels(QuotaHeadingHeight);
                     foreach (var row in rows)
                     {
                         int rowHeight = Pixels(RowHeight(row));
