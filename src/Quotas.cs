@@ -56,7 +56,7 @@ namespace AnbyPet
                                 break;
                             case "agy":
                             case "antigravity-cli":
-                                if (ignoreAgyPid == 0 || process.Id != ignoreAgyPid)
+                                if (ignoreAgyPid == 0 || (process.Id != ignoreAgyPid && !QuotaWorker.Owns(ignoreAgyPid, process.Id)))
                                     running.AntigravityCli |= process.SessionId == ownSession;
                                 break;
                         }
@@ -583,7 +583,7 @@ namespace AnbyPet
             return null;
         }
 
-        private static ProcessStartInfo UsageProcess(LocalStore store, string agy)
+        private static ProcessStartInfo UsageProcess(LocalStore store)
         {
             // Scope redirects to the quota process so the user's GUI and terminal profiles keep their own settings.
             var work = store.CheckedDirectory(true, "agy", "run");
@@ -593,14 +593,10 @@ namespace AnbyPet
             var temp = store.CheckedDirectory(true, "agy", "run", "temp");
             var gemini = store.CheckedDirectory(true, "agy", "run", "profile", ".gemini");
             store.CheckedDirectory(true, "agy", "run", "profile", ".gemini", "antigravity-cli");
-            var log = Path.Combine(work, "quota.log");
-            if (File.Exists(log) && (File.GetAttributes(log) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("The quota log is a reparse point.");
-
             var start = new ProcessStartInfo
             {
-                FileName = agy,
-                Arguments = UsageArguments + " --log-file \"" + log + "\"",
+                FileName = System.Windows.Forms.Application.ExecutablePath,
+                Arguments = "--antigravity-usage-worker",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardInput = true,
@@ -626,6 +622,21 @@ namespace AnbyPet
             environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1";
             environment["CI"] = "true";
             return start;
+        }
+
+        internal static int RunUsageWorker(LocalStore store)
+        {
+            try
+            {
+                var executable = new AntigravityCli().FindExecutable(store);
+                if (executable == null) return 1;
+                var work = store.CheckedDirectory(false, "agy", "run");
+                var log = Path.Combine(work, "quota.log");
+                if (File.Exists(log) && (File.GetAttributes(log) & FileAttributes.ReparsePoint) != 0) return 1;
+                return QuotaWorker.Run(executable, UsageArguments + " --log-file \"" + log + "\"", work);
+            }
+            catch (IOException) { return 1; }
+            catch (UnauthorizedAccessException) { return 1; }
         }
 
         internal AntigravityReadResult Query(LocalStore store, CancellationToken cancel)
@@ -664,7 +675,7 @@ namespace AnbyPet
             string stdout = null;
             string stderr = null;
             ProcessStartInfo start;
-            try { start = UsageProcess(store, agy); }
+            try { start = UsageProcess(store); }
             catch (IOException) { result.Error = AntigravityReadError.Storage; return null; }
             catch (UnauthorizedAccessException) { result.Error = AntigravityReadError.Storage; return null; }
 

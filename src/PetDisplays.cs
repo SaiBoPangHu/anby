@@ -92,6 +92,8 @@ namespace AnbyPet
             return GetWindowRect(window, out bounds) ? bounds.ToRectangle() : Rectangle.Empty;
         }
 
+        internal static IntPtr RootOwnerAt(Point point) { return GetAncestor(WindowFromPoint(point), 3); }
+
         internal static bool MoveWindow(IntPtr window, Point position)
         {
             const uint keepSizeAndOrder = 0x0001 | 0x0004 | 0x0010;
