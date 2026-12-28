@@ -1,10 +1,60 @@
+param([string]$OutputPath)
+
 $ErrorActionPreference = 'Stop'
 $projectPath = $PSScriptRoot
 $sourcesPath = Join-Path $projectPath 'src'
-$exePath = Join-Path $projectPath 'AnbyPet.exe'
+$exePath = if ($OutputPath) { [IO.Path]::GetFullPath($OutputPath) } else { Join-Path $projectPath 'AnbyPet.exe' }
 $spritePath = Join-Path $projectPath 'anby-desktop-pet-v1.png'
-$petFullPath = Join-Path $projectPath 'anby-burger-halfbody-v2-mirror.png'
-$petEmptyPath = Join-Path $projectPath 'assets\anby-burger-empty.png'
+$petAssetsPath = Join-Path $projectPath 'assets'
+$petResources = @{
+    'actions\idle.png' = 'PetFull.png'
+    'actions\body-empty.png' = 'PetEmpty.png'
+    'actions\burger.png' = 'PetBurger.png'
+    'actions\blink-half.png' = 'PetBlinkHalf.png'
+    'actions\blink-closed.png' = 'PetBlinkClosed.png'
+    'actions\task-eyes.png' = 'PetAttention.png'
+    'full-body\seat-legs-relaxed.png' = 'PetSeatLegs.png'
+    'lounge\idle.png' = 'LoungeIdle.png'
+    'lounge\no-burger.png' = 'LoungeEmpty.png'
+    'lounge\blink.png' = 'LoungeBlink.png'
+    'lounge\brace.png' = 'FullBodyLoungeBrace.png'
+    'lounge\cushion.png' = 'LoungeCushion.png'
+    'lounge\actions\stretch.png' = 'LoungeStretch.png'
+    'lounge\actions\tuck.png' = 'LoungeTuck.png'
+    'lounge\actions\listen.png' = 'LoungeListen.png'
+    'lounge\actions\restock.png' = 'LoungeRestock.png'
+    'lounge\actions\blanket.png' = 'LoungeBlanket.png'
+    'vignettes\plane.png' = 'VignettePlane.png'
+    'vignettes\airship.png' = 'VignetteAirship.png'
+    'vignettes\creature.png' = 'VignetteCreature.png'
+    'vignettes\encounter-ready.png' = 'VignetteEncounterReady.png'
+    'vignettes\encounter-dodge.png' = 'VignetteEncounterDodge.png'
+    'vignettes\encounter-strike.png' = 'VignetteEncounterStrike.png'
+    'vignettes\encounter-recover.png' = 'VignetteEncounterRecover.png'
+    'full-body\seat-crouch.png' = 'FullBodySeatCrouch.png'
+    'full-body\seat-extend.png' = 'FullBodySeatExtend.png'
+    'full-body\stand.png' = 'FullBodyStand.png'
+    'full-body\walk-01.png' = 'FullBodyWalk01.png'
+    'full-body\walk-06.png' = 'FullBodyWalk06.png'
+    'full-body\gait-01.png' = 'FullBodyGait01.png'
+    'full-body\gait-02.png' = 'FullBodyGait02.png'
+    'full-body\gait-03.png' = 'FullBodyGait03.png'
+    'full-body\gait-04.png' = 'FullBodyGait04.png'
+    'full-body\gait-05.png' = 'FullBodyGait05.png'
+    'full-body\gait-06.png' = 'FullBodyGait06.png'
+    'full-body\gait-07.png' = 'FullBodyGait07.png'
+    'full-body\gait-08.png' = 'FullBodyGait08.png'
+    'full-body\task-focused.png' = 'FullBodyFocused.png'
+    'full-body\task-complete.png' = 'FullBodyComplete.png'
+    'full-body\task-anomaly.png' = 'FullBodyAnomaly.png'
+}
+$petArguments = @(foreach ($assetName in $petResources.Keys) {
+    $assetPath = Join-Path $petAssetsPath $assetName
+    if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf)) {
+        throw "Missing pet artwork $assetPath."
+    }
+    '/resource:{0},AnbyPet.{1}' -f $assetPath, $petResources[$assetName]
+})
 $capturePath = Join-Path $projectPath 'third_party\PresentMon\PresentMon-2.6.0-x64.exe'
 $captureNotice = Join-Path $projectPath 'third_party\PresentMon\LICENSE.txt'
 $captureDigest = 'B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF'
@@ -62,7 +112,7 @@ try {
     $sources = @(Get-ChildItem -LiteralPath $sourcesPath -Filter '*.cs' -File | ForEach-Object FullName)
     & $compilerPath /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 `
         "/out:$exePath" "/win32manifest:$manifestPath" "/win32icon:$iconPath" `
-        "/resource:$petFullPath,AnbyPet.PetFull.png" "/resource:$petEmptyPath,AnbyPet.PetEmpty.png" "/resource:$iconPath,AnbyPet.Tray.ico" `
+        @petArguments "/resource:$iconPath,AnbyPet.Tray.ico" `
         "/resource:$capturePath,AnbyPet.PresentMon.exe" "/resource:$captureNotice,AnbyPet.PresentMon.LICENSE.txt" `
         /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll `
         /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:System.Management.dll @sources
