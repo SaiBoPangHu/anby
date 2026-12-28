@@ -34,10 +34,10 @@ namespace AnbyPet
             using (var current = Process.GetCurrentProcess()) ownPid = current.Id;
         }
 
-        internal double? Sample(long now, bool panelOpen)
+        internal double? Sample(long now, bool panelOpen, bool captureEnabled)
         {
             int pid = ForegroundProcess(panelOpen);
-            if (pid != sourcePid)
+            if (pid != sourcePid || !captureEnabled)
             {
                 sourcePid = pid;
                 latest = null;
@@ -46,7 +46,7 @@ namespace AnbyPet
 
             if (request != null && request.IsCompleted)
             {
-                if (requestPid == sourcePid)
+                if (captureEnabled && requestPid == sourcePid)
                 {
                     latest = request.Result;
                     nextSample = latest.HasValue ? now : now + EmptyRetryDelay;
@@ -54,7 +54,7 @@ namespace AnbyPet
                 request = null;
             }
 
-            if (!stopped && sourcePid != 0 && request == null && now >= nextSample)
+            if (captureEnabled && !stopped && sourcePid != 0 && request == null && now >= nextSample)
             {
                 requestPid = pid;
                 request = Task.Run(() => Capture(pid));

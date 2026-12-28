@@ -23,11 +23,7 @@ namespace AnbyPet
                 var probe = CreateWindowEx(0, "STATIC", null, 0x80000000, center.X, center.Y, 1, 1,
                     IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                 if (probe == IntPtr.Zero) return 1.0;
-                try
-                {
-                    uint dpi = GetDpiForWindow(probe);
-                    return dpi == 0 ? 1.0 : dpi / 96.0;
-                }
+                try { return WindowScale(probe); }
                 finally { DestroyWindow(probe); }
             }
         }
@@ -90,6 +86,12 @@ namespace AnbyPet
         {
             NativeRect bounds;
             return GetWindowRect(window, out bounds) ? bounds.ToRectangle() : Rectangle.Empty;
+        }
+
+        internal static double WindowScale(IntPtr window)
+        {
+            uint dpi = GetDpiForWindow(window);
+            return dpi == 0 ? 1.0 : dpi / 96.0;
         }
 
         internal static IntPtr RootOwnerAt(Point point) { return GetAncestor(WindowFromPoint(point), 3); }

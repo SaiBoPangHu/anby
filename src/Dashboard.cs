@@ -10,8 +10,6 @@ namespace AnbyPet
     {
         internal double? Fps;
         internal MouseBatteryReading? MouseBattery;
-        internal string ArmouryStatus;
-        internal string ArmouryDetail;
         internal AiTaskRow[] TaskRows = AiTaskMonitor.InitialRows;
         internal RunningProviders Providers = new RunningProviders();
         internal QuotaSnapshot Codex, Antigravity;
@@ -28,20 +26,23 @@ namespace AnbyPet
         private const int ScrollLineHeight = 24;
         private readonly Panel viewport;
         private readonly Board board;
+        private readonly PanelClock clockView;
         private readonly DashboardScrollBar scrollBar;
         private readonly Button close;
-        private readonly Button applications;
-        private readonly ContextMenuStrip applicationMenu, announcementMenu;
+        private readonly Button actions;
+        private readonly ContextMenuStrip applicationMenu;
+        private readonly PanelMenu petActionMenu, announcementMenu;
         private readonly Func<Rectangle> petBounds;
         private readonly Font closeFont = new Font("Segoe UI", 13);
         private Rectangle? returnBounds;
-        private bool dragging, watchingMouse;
+        private bool dragging, watchingMouse, showingClock;
         private int wheelRemainder;
 
-        internal Dashboard(Icon icon, ContextMenuStrip applicationMenu, PanelAnnouncementMenu announcementMenu,
-            Func<Rectangle> petBounds)
+        internal Dashboard(Icon icon, ContextMenuStrip applicationMenu, PanelMenu petActionMenu,
+            PanelMenu announcementMenu, Func<Rectangle> petBounds)
         {
             this.applicationMenu = applicationMenu;
+            this.petActionMenu = petActionMenu;
             this.announcementMenu = announcementMenu;
             this.petBounds = petBounds;
             Text = "安比桌宠";
@@ -58,12 +59,15 @@ namespace AnbyPet
             ClientSize = new Size(420, MaximumBoardHeight + CaptionHeight + 2);
             Padding = new Padding(1, CaptionHeight + 1, 1, 1);
             viewport = new Panel { Dock = DockStyle.Fill, BackColor = Board.Canvas };
-            board = new Board(icon, announcementMenu);
+            board = new Board(icon, announcementMenu, delegate { SetClockPage(true); });
             scrollBar = new DashboardScrollBar();
             viewport.Controls.Add(board);
             viewport.Controls.Add(scrollBar);
             scrollBar.BringToFront();
             Controls.Add(viewport);
+            clockView = new PanelClock { Dock = DockStyle.Fill, Visible = false };
+            clockView.BackRequested += delegate { SetClockPage(false); };
+            Controls.Add(clockView);
             close = new Button
             {
                 Text = "×",
@@ -81,32 +85,37 @@ namespace AnbyPet
             close.FlatAppearance.MouseDownBackColor = Board.Surface;
             close.Click += delegate { Hide(); };
             Controls.Add(close);
-            applications = new Button
+            var applications = CaptionMenuButton("应用管理", close.Left, button => applicationMenu.Show(button,
+                new Point(button.Width, button.Height), ToolStripDropDownDirection.BelowLeft));
+            actions = CaptionMenuButton("桌宠动作", applications.Left, petActionMenu.ShowFrom);
+            viewport.Resize += delegate { FitBoard(); };
+            scrollBar.ValueChanged += delegate { board.Top = -scrollBar.Value; };
+        }
+
+        private Button CaptionMenuButton(string label, int right, Action<Button> onClick)
+        {
+            var button = new Button
             {
-                Text = "应用管理",
+                Text = label,
                 Font = board.LabelFont,
                 FlatStyle = FlatStyle.Flat,
                 UseVisualStyleBackColor = false,
                 ForeColor = Board.Muted,
                 BackColor = Board.Canvas,
                 Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Bounds = new Rectangle(close.Left - 78, 4, 74, 24)
+                Bounds = new Rectangle(right - 78, 4, 74, 24)
             };
-            applications.FlatAppearance.BorderColor = Board.Divider;
-            applications.FlatAppearance.MouseOverBackColor = Board.Divider;
-            applications.FlatAppearance.MouseDownBackColor = Board.Surface;
-            applications.Click += delegate
-            {
-                applicationMenu.Show(applications, new Point(applications.Width, applications.Height),
-                    ToolStripDropDownDirection.BelowLeft);
-            };
-            Controls.Add(applications);
-            viewport.Resize += delegate { FitBoard(); };
-            scrollBar.ValueChanged += delegate { board.Top = -scrollBar.Value; };
+            button.FlatAppearance.BorderColor = Board.Divider;
+            button.FlatAppearance.MouseOverBackColor = Board.Divider;
+            button.FlatAppearance.MouseDownBackColor = Board.Surface;
+            button.Click += delegate { onClick(button); };
+            Controls.Add(button);
+            return button;
         }
 
         internal void Open(PanelData data, PetDisplays.Display display)
         {
+            SetClockPage(false);
             UpdateReadings(data);
             using (PetDisplays.PhysicalCoordinates.Enter())
             {
@@ -135,20 +144,41 @@ namespace AnbyPet
         {
             int previousHeight = board.Height;
             board.UpdateReadings(data);
-            if (Visible && board.Height != previousHeight)
-            {
-                var area = Screen.FromControl(this).WorkingArea;
-                int height = PanelHeight(area);
-                int top = Math.Max(area.Top, Math.Min(Bottom, area.Bottom) - height);
-                SetBounds(Left, top, Width, height);
-                AvoidPet();
-            }
+            if (Visible && !showingClock && board.Height != previousHeight) FitContentHeight();
             FitBoard();
+        }
+
+        internal bool MonitoringVisible { get { return Visible && !showingClock; } }
+
+        private void SetClockPage(bool show)
+        {
+            if (showingClock == show) return;
+            showingClock = show;
+            viewport.Visible = !show;
+            clockView.Visible = show;
+            clockView.SetActive(Visible && show);
+            if (Visible) FitContentHeight();
+            if (!show && Visible) board.FocusClock();
+        }
+
+        private void FitContentHeight()
+        {
+            using (PetDisplays.PhysicalCoordinates.Enter())
+            {
+                var bounds = PetDisplays.WindowBounds(Handle);
+                var area = PetDisplays.ForBounds(bounds).WorkArea;
+                if (area.IsEmpty) return;
+                int height = PanelHeight(area);
+                int top = Math.Max(area.Top, Math.Min(bounds.Bottom, area.Bottom) - height);
+                if (bounds.Height != height || bounds.Top != top) SetBounds(bounds.Left, top, bounds.Width, height);
+            }
+            AvoidPet();
         }
 
         private int PanelHeight(Rectangle area)
         {
-            return Math.Min(Padding.Vertical + Math.Min(board.Height, MaximumBoardHeight), Math.Max(180, area.Height - 24));
+            int content = showingClock ? clockView.ContentHeight : Math.Min(board.Height, MaximumBoardHeight);
+            return Math.Min(Padding.Vertical + content, Math.Max(180, area.Height - 24));
         }
 
         internal void PlaceForFullscreen(PetDisplays.Display secondary)
@@ -265,7 +295,7 @@ namespace AnbyPet
                 e.Graphics.DrawLine(pen, 1, Padding.Top - 1, ClientSize.Width - 2, Padding.Top - 1);
             }
             Board.Draw(e.Graphics, Text, board.LabelFont, Board.Muted,
-                new Rectangle(16, 1, applications.Left - 20, Padding.Top - 1));
+                new Rectangle(16, 1, Math.Max(0, actions.Left - 20), Padding.Top - 1));
         }
 
         protected override void WndProc(ref Message message)
@@ -291,10 +321,10 @@ namespace AnbyPet
                 AvoidPet();
             }
             base.WndProc(ref message);
-            if (message.Msg != hitTest || message.Result != (IntPtr)client || applications == null) return;
+            if (message.Msg != hitTest || message.Result != (IntPtr)client || actions == null) return;
             long position = message.LParam.ToInt64();
             var point = PointToClient(new Point(unchecked((short)position), unchecked((short)(position >> 16))));
-            if (point.Y >= 0 && point.Y < Padding.Top && point.X >= 0 && point.X < applications.Left)
+            if (point.Y >= 0 && point.Y < Padding.Top && point.X >= 0 && point.X < actions.Left)
                 message.Result = (IntPtr)caption;
         }
 
@@ -302,17 +332,26 @@ namespace AnbyPet
         {
             if (!Visible || dragging || PetDisplays.WindowBounds(Handle).Contains(point) || petBounds().Contains(point) ||
                 PetDisplays.RootOwnerAt(point) == Handle) return;
-            if (MenuContains(applicationMenu, point) || MenuContains(announcementMenu, point)) return;
+            if (MenuContains(applicationMenu, point) || MenuContains(announcementMenu, point) ||
+                MenuContains(petActionMenu, point)) return;
             Hide();
         }
 
-        private static bool MenuContains(ContextMenuStrip menu, Point point)
+        private static bool MenuContains(ToolStripDropDown menu, Point point)
         {
-            return menu.Visible && PetDisplays.WindowBounds(menu.Handle).Contains(point);
+            if (menu == null || !menu.Visible) return false;
+            if (PetDisplays.WindowBounds(menu.Handle).Contains(point)) return true;
+            foreach (ToolStripItem item in menu.Items)
+            {
+                var group = item as ToolStripDropDownItem;
+                if (group != null && group.HasDropDownItems && MenuContains(group.DropDown, point)) return true;
+            }
+            return false;
         }
 
         protected override void OnVisibleChanged(EventArgs e)
         {
+            if (clockView != null) clockView.SetActive(Visible && showingClock);
             if (Visible)
             {
                 if (!watchingMouse) watchingMouse = RawMouse.Listen(Handle);
@@ -322,6 +361,7 @@ namespace AnbyPet
                 StopListening();
                 if (applicationMenu != null && applicationMenu.Visible) applicationMenu.Close();
                 if (announcementMenu != null && announcementMenu.Visible) announcementMenu.Close();
+                if (petActionMenu != null && petActionMenu.Visible) petActionMenu.Close();
             }
             base.OnVisibleChanged(e);
         }
@@ -342,7 +382,7 @@ namespace AnbyPet
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             int lines = SystemInformation.MouseWheelScrollLines;
-            if (scrollBar.Maximum > 0 && lines != 0)
+            if (!showingClock && scrollBar.Maximum > 0 && lines != 0)
             {
                 const int deltaPerNotch = 120;
                 int step = lines < 0 ? viewport.ClientSize.Height : lines * ScrollLineHeight;
@@ -357,6 +397,12 @@ namespace AnbyPet
 
         protected override bool ProcessCmdKey(ref Message message, Keys keyData)
         {
+            if (showingClock)
+            {
+                if (keyData != Keys.Escape) return base.ProcessCmdKey(ref message, keyData);
+                SetClockPage(false);
+                return true;
+            }
             if (scrollBar.Maximum == 0) return base.ProcessCmdKey(ref message, keyData);
             int page = Math.Max(ScrollLineHeight, viewport.ClientSize.Height - ScrollLineHeight);
             switch (keyData)
@@ -390,17 +436,17 @@ namespace AnbyPet
         }
     }
 
-    internal sealed class PanelAnnouncementMenu : ContextMenuStrip
+    internal sealed class PanelMenu : ContextMenuStrip
     {
         private Control anchor;
 
-        internal PanelAnnouncementMenu()
+        internal PanelMenu(string label)
         {
-            AccessibleName = "额度重置公告";
+            AccessibleName = label;
             ShowImageMargin = false;
             BackColor = Board.Canvas;
             ForeColor = Board.Ink;
-            Renderer = new ToolStripProfessionalRenderer(new AnnouncementColors()) { RoundedEdges = false };
+            Renderer = new MenuRenderer();
         }
 
         internal void ShowFrom(Control button)
@@ -439,7 +485,23 @@ namespace AnbyPet
             base.OnClosed(e);
         }
 
-        private sealed class AnnouncementColors : ProfessionalColorTable
+        private sealed class MenuRenderer : ToolStripProfessionalRenderer
+        {
+            internal MenuRenderer() : base(new MenuColors()) { RoundedEdges = false; }
+
+            protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+            {
+                using (var fill = new SolidBrush(Board.Canvas)) e.Graphics.FillRectangle(fill, e.AffectedBounds);
+            }
+
+            protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+            {
+                e.ArrowColor = Board.Muted;
+                base.OnRenderArrow(e);
+            }
+        }
+
+        private sealed class MenuColors : ProfessionalColorTable
         {
             public override Color ToolStripDropDownBackground { get { return Board.Canvas; } }
             public override Color MenuBorder { get { return Board.Divider; } }
@@ -591,12 +653,8 @@ namespace AnbyPet
         private readonly Font number = new Font("Segoe UI", 18, FontStyle.Bold);
         private readonly Font small = new Font("Microsoft YaHei UI", 9);
         private readonly Icon idleAnby;
-        private readonly Button announcements;
-        private readonly ToolTip armouryTip = new ToolTip();
+        private readonly Button announcements, monitorClock;
         private PanelData data = new PanelData();
-        private bool armouryHovered;
-
-        private string ArmouryStatus { get { return data.ArmouryStatus ?? "正在采样"; } }
 
         private string BatteryStatus
         {
@@ -609,25 +667,31 @@ namespace AnbyPet
             }
         }
 
-        private Rectangle ArmouryCard
-        {
-            get
-            {
-                int width = ClientSize.Width - 2 * Inset;
-                int available = width - 2 * CardGap;
-                int fpsWidth = available / 3;
-                int batteryWidth = available * 3 / 10;
-                return new Rectangle(Inset + fpsWidth + CardGap, 55, available - fpsWidth - batteryWidth, 76);
-            }
-        }
-
         internal Font LabelFont { get { return small; } }
 
-        internal Board(Icon icon, PanelAnnouncementMenu announcementMenu)
+        internal Board(Icon icon, PanelMenu announcementMenu, Action showClock)
         {
             idleAnby = new Icon(icon, 48, 48);
             BackColor = Canvas;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+            monitorClock = new Button
+            {
+                Name = "monitorClock",
+                AccessibleName = "打开时钟与计时器",
+                TextAlign = ContentAlignment.MiddleRight,
+                Cursor = Cursors.Hand,
+                Font = title,
+                FlatStyle = FlatStyle.Flat,
+                UseVisualStyleBackColor = false,
+                ForeColor = Muted,
+                BackColor = Canvas
+            };
+            monitorClock.FlatAppearance.BorderSize = 0;
+            monitorClock.FlatAppearance.MouseOverBackColor = Surface;
+            monitorClock.FlatAppearance.MouseDownBackColor = Divider;
+            monitorClock.Click += delegate { showClock(); };
+            UpdateClock();
+            Controls.Add(monitorClock);
             announcements = new Button
             {
                 Text = "额度重置公告",
@@ -643,18 +707,31 @@ namespace AnbyPet
             announcements.FlatAppearance.MouseDownBackColor = Canvas;
             announcements.Click += delegate { announcementMenu.ShowFrom(announcements); };
             Controls.Add(announcements);
-            PositionAnnouncementButton();
+            PositionButtons();
         }
 
         protected override void OnSizeChanged(EventArgs e)
         {
             base.OnSizeChanged(e);
-            if (announcements != null) PositionAnnouncementButton();
+            if (announcements != null) PositionButtons();
         }
 
-        private void PositionAnnouncementButton()
+        private void PositionButtons()
         {
+            int clockWidth = Math.Max(0, (ClientSize.Width - 2 * Inset) * 2 / 5);
+            monitorClock.SetBounds(ClientSize.Width - Inset - clockWidth, 10, clockWidth, 37);
             announcements.Location = new Point(Math.Max(Inset, ClientSize.Width - Inset - announcements.Width), QuotaHeadingTop);
+        }
+
+        private void UpdateClock()
+        {
+            string text = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " ›";
+            if (monitorClock.Text != text) monitorClock.Text = text;
+        }
+
+        internal void FocusClock()
+        {
+            monitorClock.Focus();
         }
 
         internal static string Percentage(double? value)
@@ -676,12 +753,10 @@ namespace AnbyPet
         internal void UpdateReadings(PanelData readings)
         {
             data = readings;
-            string description = "奥创监控 " + ArmouryStatus;
-            if (!string.IsNullOrWhiteSpace(data.ArmouryDetail)) description += "\n" + data.ArmouryDetail;
-            description += "\n鼠标电量 " + BatteryStatus;
+            UpdateClock();
+            string description = "游戏帧率 " + (data.Fps.HasValue ? FrameRate(data.Fps) : "暂无读数") + "\n鼠标电量 " + BatteryStatus;
             if (data.MouseBattery.GetValueOrDefault().Charging) description += " 充电中";
             if (AccessibleDescription != description) AccessibleDescription = description;
-            if (armouryHovered) UpdateArmouryTip();
             int codexRows = data.Codex == null ? 0 : data.Codex.Windows.Count;
             int antigravityRows = data.Antigravity == null ? 0 : data.Antigravity.Windows.Count;
             if (data.Providers.Codex && data.Codex != null && !string.IsNullOrWhiteSpace(data.CodexStatus))
@@ -699,19 +774,15 @@ namespace AnbyPet
             int left = Inset, width = ClientSize.Width - 2 * left;
             var header = new Rectangle(left, 12, width, 33);
             Draw(g, "系统监测", title, Ink, header);
-            Draw(g, DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture), title, Muted, header, true);
 
-            var armouryCard = ArmouryCard;
-            var fpsCard = new Rectangle(left, armouryCard.Top, armouryCard.Left - left - CardGap, armouryCard.Height);
+            int fpsWidth = (width - CardGap) / 2;
+            var fpsCard = new Rectangle(left, 55, fpsWidth, 76);
             var fps = MetricCard(g, fpsCard, "游戏帧率");
             if (data.Fps.HasValue) Draw(g, FrameRate(data.Fps), number, Ink, fps);
             else g.DrawIcon(idleAnby, new Rectangle(fps.X, fps.Y + 3, 42, 42));
 
-            var armoury = MetricCard(g, armouryCard, "奥创监控");
-            Draw(g, ArmouryStatus, heading, Ink, armoury);
-
-            var batteryCard = new Rectangle(armouryCard.Right + CardGap, armouryCard.Top,
-                left + width - armouryCard.Right - CardGap, armouryCard.Height);
+            var batteryCard = new Rectangle(fpsCard.Right + CardGap, fpsCard.Top,
+                width - fpsWidth - CardGap, fpsCard.Height);
             var battery = MetricCard(g, batteryCard, "鼠标电量");
             var mouse = data.MouseBattery.GetValueOrDefault();
             Draw(g, BatteryStatus, mouse.Percent.HasValue ? number : heading,
@@ -725,28 +796,6 @@ namespace AnbyPet
             Provider(g, "Antigravity", data.Providers.Antigravity, "CLI 同步", data.AntigravityStatus, data.Antigravity, left, width, ref y);
             if (data.StorageError != null)
                 Draw(g, data.StorageError, small, Amber, new Rectangle(left, y + 9, width, 24));
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            bool overCard = ArmouryCard.Contains(e.Location);
-            if (armouryHovered == overCard) return;
-            armouryHovered = overCard;
-            UpdateArmouryTip();
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            armouryHovered = false;
-            UpdateArmouryTip();
-        }
-
-        private void UpdateArmouryTip()
-        {
-            string detail = armouryHovered ? data.ArmouryDetail ?? ArmouryStatus : "";
-            if (armouryTip.GetToolTip(this) != detail) armouryTip.SetToolTip(this, detail);
         }
 
         private Rectangle MetricCard(Graphics g, Rectangle bounds, string label)
@@ -814,7 +863,6 @@ namespace AnbyPet
                 number.Dispose();
                 small.Dispose();
                 idleAnby.Dispose();
-                armouryTip.Dispose();
             }
             base.Dispose(disposing);
         }
