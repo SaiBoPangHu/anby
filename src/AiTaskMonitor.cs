@@ -39,12 +39,14 @@ namespace AnbyPet
         internal readonly AiTaskRow[] Rows;
         internal readonly string[] Notices;
         internal readonly AiTaskWaiting[] Waiting;
+        internal readonly bool Failed;
 
-        internal AiTaskUpdate(AiTaskRow codex, AiTaskRow antigravity, string[] notices, AiTaskWaiting[] waiting)
+        internal AiTaskUpdate(AiTaskRow codex, AiTaskRow antigravity, string[] notices, AiTaskWaiting[] waiting, bool failed)
         {
             Rows = new[] { codex, antigravity };
             Notices = notices;
             Waiting = waiting;
+            Failed = failed;
         }
     }
 
@@ -77,7 +79,8 @@ namespace AnbyPet
             if (!codexRunning) codex.ClearActive();
             if (!antigravityRunning) antigravity.ClearActive();
             var waiting = antigravityRunning ? antigravity.Waiting : new AiTaskWaiting[0];
-            return new AiTaskUpdate(c, a, notices.ToArray(), waiting);
+            bool failed = (codexRunning && codex.Failed) || (antigravityRunning && antigravity.Failed);
+            return new AiTaskUpdate(c, a, notices.ToArray(), waiting, failed);
         }
 
         private static string Notice(string provider, string verb, int count)
@@ -124,6 +127,7 @@ namespace AnbyPet
             private string index, lastStatus;
             private DateTimeOffset lastTime;
             internal int Completions { get; private set; }
+            internal bool Failed { get; private set; }
 
             internal CodexTasks(string profile)
             {
@@ -139,6 +143,7 @@ namespace AnbyPet
             internal AiTaskRow Read(DateTimeOffset now, DateTimeOffset started)
             {
                 Completions = 0;
+                Failed = false;
                 if (!Directory.Exists(sessions)) return Status("Codex", false, 0, null, default(DateTimeOffset), now);
                 var files = new Dictionary<string, FileInfo>(StringComparer.OrdinalIgnoreCase);
                 var sqlSubagents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -327,10 +332,13 @@ namespace AnbyPet
                 if (trace.Turn == null || trace.Turn == turn) trace.Active = false;
                 string outcome = kind == "turn_aborted" ? "中断" : Json.Value(payload, "error") == null ? "完成" : "失败";
                 if (time >= lastTime) { lastStatus = outcome; lastTime = time; }
-                if (outcome != "完成" || time < started || !announced.Add(turn)) return;
-                announcedOrder.Enqueue(turn);
+                if (outcome == "中断" || time < started) return;
+                string noticeKey = turn + ":" + outcome;
+                if (!announced.Add(noticeKey)) return;
+                announcedOrder.Enqueue(noticeKey);
                 if (announcedOrder.Count > 128) announced.Remove(announcedOrder.Dequeue());
-                Completions++;
+                if (outcome == "完成") Completions++;
+                else Failed = true;
             }
 
             private sealed class Trace
@@ -360,6 +368,7 @@ namespace AnbyPet
             private DateTimeOffset lastTime;
             private string lastStatus;
             internal int Completions { get; private set; }
+            internal bool Failed { get; private set; }
             internal AiTaskWaiting[] Waiting { get; private set; }
 
             internal AntigravityTasks(string database) { this.database = database; Waiting = new AiTaskWaiting[0]; }
@@ -373,6 +382,7 @@ namespace AnbyPet
             internal AiTaskRow Read(DateTimeOffset now, DateTimeOffset started)
             {
                 Completions = 0;
+                Failed = false;
                 var rows = new List<Summary>();
                 bool readable = TaskSqlite.Read(database, "SELECT conversation_id,status,not_fully_idle,killed," +
                     "last_user_input_step_index,last_user_input_time,last_modified_time,step_count,title,preview,raw_summary " +
@@ -454,6 +464,7 @@ namespace AnbyPet
                             lastStatus = outcome;
                         }
                         if (outcome == "结束") Completions++;
+                        else if (outcome == "失败") Failed = true;
                     }
                     previous[row.Id] = row;
                 }
