@@ -89,6 +89,8 @@ namespace AnbyPet
                 new Point(button.Width, button.Height), ToolStripDropDownDirection.BelowLeft));
             actions = CaptionMenuButton("桌宠动作", applications.Left, petActionMenu.ShowFrom);
             viewport.Resize += delegate { FitBoard(); };
+            viewport.VisibleChanged += CheckMonitoring;
+            Resize += CheckMonitoring;
             scrollBar.ValueChanged += delegate { board.Top = -scrollBar.Value; };
         }
 
@@ -148,7 +150,14 @@ namespace AnbyPet
             FitBoard();
         }
 
-        internal bool MonitoringVisible { get { return Visible && !showingClock; } }
+        internal bool MonitoringVisible { get { return viewport.Visible && WindowState != FormWindowState.Minimized; } }
+        internal event Action MonitoringSuspended;
+
+        private void CheckMonitoring(object sender, EventArgs e)
+        {
+            var suspended = MonitoringSuspended;
+            if (!MonitoringVisible && suspended != null) suspended();
+        }
 
         private void SetClockPage(bool show)
         {

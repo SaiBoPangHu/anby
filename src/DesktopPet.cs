@@ -85,7 +85,32 @@ namespace AnbyPet
                     var display = PetDisplays.AtCursor();
                     if (display.Handle != IntPtr.Zero) Bounds = Corner(display, false, Rectangle.Empty);
                 }
-                Show();
+                if (Visible)
+                {
+                    ReconcileCanvas(true);
+                    RefreshPose();
+                }
+                else Show();
+                PetDisplays.RaiseWithoutActivation(Handle);
+            }
+        }
+
+        internal void RestoreIfCovered(int ownProcess)
+        {
+            if (!Visible || !IsHandleCreated || dragging || drawingSprite || surface == null) return;
+            var bounds = PetDisplays.WindowBounds(Handle);
+            if (bounds.IsEmpty || surface.Size != bounds.Size) return;
+
+            // Check opaque points on the head and body so the transparent margins do not count as occlusion.
+            int x = bounds.Width / 2;
+            for (int height = 4; height <= 7; height++)
+            {
+                int y = bounds.Height * height / 10;
+                if (surface.Bitmap.GetPixel(x, y).A < 224) continue;
+                var point = new Point(bounds.Left + x, bounds.Top + y);
+                if (!PetDisplays.CoveredByNormalWindow(point, ownProcess)) continue;
+                PetDisplays.RaiseWithoutActivation(Handle);
+                return;
             }
         }
 

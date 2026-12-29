@@ -9,6 +9,8 @@ namespace AnbyPet
         private const uint NearestMonitor = 2;
         private const uint RootWindow = 2;
         private const int CaptionStyle = 0x00C00000;
+        private const int ExtendedStyle = -20;
+        private const int TopmostStyle = 0x00000008;
         private static readonly int RectSize = Marshal.SizeOf(typeof(NativeRect));
 
         internal struct Display
@@ -100,6 +102,25 @@ namespace AnbyPet
         {
             const uint keepSizeAndOrder = 0x0001 | 0x0004 | 0x0010;
             return SetWindowPos(window, IntPtr.Zero, position.X, position.Y, 0, 0, keepSizeAndOrder);
+        }
+
+        internal static void RaiseWithoutActivation(IntPtr window)
+        {
+            const uint keepBoundsAndFocus = 0x0001 | 0x0002 | 0x0010 | 0x0200;
+            const uint showWindow = 0x0040;
+            SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, keepBoundsAndFocus | showWindow);
+        }
+
+        internal static bool CoveredByNormalWindow(Point point, int ownProcess)
+        {
+            var window = Root(WindowFromPoint(point));
+            if (window == IntPtr.Zero || ProcessId(window) == ownProcess ||
+                (GetWindowLong(window, ExtendedStyle) & TopmostStyle) != 0) return false;
+
+            Rectangle bounds;
+            if (!AppBounds(window, ownProcess, ProcessId(GetShellWindow()), out bounds)) return false;
+            var display = Read(MonitorFromPoint(point, NearestMonitor));
+            return display.Handle != IntPtr.Zero && !FillsDisplay(window, bounds, display);
         }
 
         internal static Rectangle Fit(Rectangle work, Point position, Size size)

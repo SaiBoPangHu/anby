@@ -2,8 +2,8 @@ param([string]$OutputPath)
 
 $ErrorActionPreference = 'Stop'
 $projectPath = $PSScriptRoot
-$sourcesPath = Join-Path $projectPath 'src'
-$exePath = if ($OutputPath) { [IO.Path]::GetFullPath($OutputPath) } else { Join-Path $projectPath 'AnbyPet.exe' }
+$sourcesPath = Join-Path $PSScriptRoot 'src'
+$exePath = if ($OutputPath) { [IO.Path]::GetFullPath($OutputPath) } else { Join-Path $PSScriptRoot 'AnbyPet.exe' }
 $spritePath = Join-Path $projectPath 'anby-desktop-pet-v1.png'
 $petAssetsPath = Join-Path $projectPath 'assets'
 $petResources = @{
@@ -67,7 +67,7 @@ if ((Get-FileHash -LiteralPath $capturePath).Hash -ne $captureDigest) {
 }
 
 Add-Type -AssemblyName System.Drawing
-$iconPath = Join-Path $projectPath ('.anby-icon-' + [guid]::NewGuid().ToString('N') + '.ico')
+$iconPath = Join-Path $PSScriptRoot ('.anby-icon-' + [guid]::NewGuid().ToString('N') + '.ico')
 $sprite = [System.Drawing.Bitmap]::new($spritePath)
 try {
     $layers = @(

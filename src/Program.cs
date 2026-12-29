@@ -14,9 +14,9 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: AssemblyTitle("AnbyPet")]
 [assembly: AssemblyProduct("AnbyPet")]
 [assembly: AssemblyDescription("Windows tray monitor and desktop pet")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
-[assembly: AssemblyInformationalVersion("1.3.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyInformationalVersion("1.4.0")]
 
 namespace AnbyPet
 {
@@ -189,6 +189,7 @@ namespace AnbyPet
             fullscreenTimer = new Timer { Interval = 1000 };
             fullscreenTimer.Tick += delegate { PlaceFullscreenWindows(); };
             dashboard.VisibleChanged += MonitorVisibilityChanged;
+            dashboard.MonitoringSuspended += SuspendFrames;
             QueueResetNotices(quotaResetAnnouncements.Latest, DateTimeOffset.UtcNow);
             timer.Start();
         }
@@ -286,7 +287,7 @@ namespace AnbyPet
         internal void ShowPet()
         {
             if (disposed) return;
-            if (pet == null)
+            if (pet == null || pet.IsDisposed)
             {
                 pet = new DesktopPet(ShowPanel);
                 pet.SetAutoPatrol(autoPatrol);
@@ -298,13 +299,14 @@ namespace AnbyPet
                     RepositionTaskToast();
                 };
             }
-            if (pet.Visible)
+            bool alreadyVisible = pet.Visible;
+            if (!alreadyVisible) pet.UpdateReadings(readings);
+            pet.Open();
+            if (alreadyVisible)
             {
                 SampleResetAnnouncements();
                 return;
             }
-            pet.UpdateReadings(readings);
-            pet.Open();
             Sample();
         }
 
@@ -451,7 +453,7 @@ namespace AnbyPet
         {
             if (disposed) return;
             if (pet != null) pet.CloseQuotaHint();
-            if (!dashboard.Visible) frameRate.Sample(clock.ElapsedMilliseconds, false, false);
+            if (!dashboard.Visible) frameRate.RememberForeground();
             dashboard.Open(readings, display);
             Sample();
         }
@@ -503,15 +505,22 @@ namespace AnbyPet
                         ? PetDisplays.WindowBounds(dashboard.Handle) : Rectangle.Empty;
                     if (!secondary.WorkArea.IntersectsWith(occupied)) occupied = Rectangle.Empty;
                     pet.PlaceForFullscreen(secondary, occupied);
+                    if (!fullscreen || secondary.Handle != IntPtr.Zero) pet.RestoreIfCovered(ownProcess);
                 }
                 RepositionTaskToast();
             }
         }
 
+        private void SuspendFrames()
+        {
+            readings.Fps = null;
+            frameRate.Release();
+        }
+
         private void Sample()
         {
             long time = clock.ElapsedMilliseconds;
-            readings.Fps = frameRate.Sample(time, dashboard.Visible, dashboard.MonitoringVisible);
+            readings.Fps = frameRate.Sample(dashboard.MonitoringVisible);
             if (time >= nextProcesses)
             {
                 readings.Providers = ProviderProcesses.Read(antigravityCli.ActivePid, codexAccount.ActivePid);
@@ -833,6 +842,7 @@ namespace AnbyPet
                 timer.Dispose();
                 fullscreenTimer.Dispose();
                 dashboard.VisibleChanged -= MonitorVisibilityChanged;
+                dashboard.MonitoringSuspended -= SuspendFrames;
                 tray.Visible = false;
                 tray.Dispose();
                 menu.Dispose();

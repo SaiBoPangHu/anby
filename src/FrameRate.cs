@@ -1,86 +1,86 @@
 using System;
-using System.Collections.Generic;
-using System.ComponentModel;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading.Tasks;
+using AnbyShared;
+using Microsoft.Win32.SafeHandles;
 
 namespace AnbyPet
 {
     internal sealed class FrameRateMonitor : IDisposable
     {
-        private const int EmptyRetryDelay = 15000;
-        private const int CaptureTimeout = 6000;
+        private static readonly string[] DefaultGames = { "ZenlessZoneZero", "YuanShen", "GenshinImpact", "StarRail" };
         private readonly LocalStore store;
         private readonly int ownPid;
-        private readonly string session = "AnbyPet-FPS-" + Guid.NewGuid().ToString("N");
-        private Task<double?> request;
-        private string collector;
+        private readonly SharedFrames frames;
         private IntPtr sourceWindow;
-        private int sourcePid, requestPid;
-        private long nextSample;
-        private double? latest;
-        private volatile bool stopped;
+        private int sourcePid, requested;
 
         internal FrameRateMonitor(LocalStore store)
         {
             this.store = store;
             using (var current = Process.GetCurrentProcess()) ownPid = current.Id;
+            frames = new SharedFrames(PrepareCollector, delegate { return store.CheckedDirectory(true, "fps"); });
         }
 
-        internal double? Sample(long now, bool panelOpen, bool captureEnabled)
+        internal double? Sample(bool monitoringVisible)
         {
-            int pid = ForegroundProcess(panelOpen);
-            if (pid != sourcePid || !captureEnabled)
+            RememberForeground();
+            if (!monitoringVisible || sourcePid == 0 || !IsGame(sourcePid))
             {
-                sourcePid = pid;
-                latest = null;
-                nextSample = now;
+                Release();
+                return null;
             }
-
-            if (request != null && request.IsCompleted)
-            {
-                if (captureEnabled && requestPid == sourcePid)
-                {
-                    latest = request.Result;
-                    nextSample = latest.HasValue ? now : now + EmptyRetryDelay;
-                }
-                request = null;
-            }
-
-            if (captureEnabled && !stopped && sourcePid != 0 && request == null && now >= nextSample)
-            {
-                requestPid = pid;
-                request = Task.Run(() => Capture(pid));
-            }
-            return latest;
+            requested = sourcePid;
+            var sample = frames.Poll(requested);
+            return sample.Pid == requested && sample.Status == "ok" ? sample.Fps : null;
         }
 
-        private int ForegroundProcess(bool panelOpen)
+        internal void Release()
+        {
+            if (requested == 0) return;
+            requested = 0;
+            frames.Poll(0);
+        }
+
+        // Remember only the window and PID so opening the panel or its tray menu
+        // does not displace a game. Do not resolve paths or request frames while hidden.
+        internal void RememberForeground()
         {
             var window = GetForegroundWindow();
             int pid = WindowProcess(window);
             int shell = WindowProcess(GetShellWindow());
-            if ((pid == ownPid && panelOpen) || (pid != 0 && pid == shell && IsTrayWindow(window)))
+            if (pid == ownPid || (pid != 0 && pid == shell && IsTrayWindow(window)))
             {
-                // Keep the renderer selected while its readout or the notification menu has focus.
                 window = sourceWindow;
                 pid = WindowProcess(window);
+                if (pid != sourcePid) pid = 0;
             }
-
-            if (pid == 0 || pid == ownPid || pid == shell || !IsWindowVisible(window) || IsIconic(window))
+            if (pid == ownPid || pid == shell || pid == 0 || !IsWindowVisible(window) || IsIconic(window))
             {
                 sourceWindow = IntPtr.Zero;
-                return 0;
+                sourcePid = 0;
+                return;
             }
             sourceWindow = window;
-            return pid;
+            sourcePid = pid;
+        }
+
+        private static bool IsGame(int pid)
+        {
+            using (var handle = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid))
+            {
+                if (handle.IsInvalid) return false;
+                var path = new StringBuilder(1024);
+                int size = path.Capacity;
+                if (!QueryFullProcessImageName(handle, 0, path, ref size) || size == 0) return false;
+                string image = path.ToString();
+                return AnbyGames.Matches(image.Substring(image.LastIndexOf('\\') + 1), image, DefaultGames);
+            }
         }
 
         private static int WindowProcess(IntPtr window)
@@ -97,81 +97,6 @@ namespace AnbyPet
             string windowClass = name.ToString();
             return windowClass == "Shell_TrayWnd" || windowClass == "Shell_SecondaryTrayWnd" ||
                 windowClass == "NotifyIconOverflowWindow";
-        }
-
-        private double? Capture(int pid)
-        {
-            try
-            {
-                if (stopped) return null;
-                if (collector == null) collector = PrepareCollector();
-                var data = new DisplayIntervals(pid);
-                var arguments = "--process_id " + pid.ToString(CultureInfo.InvariantCulture) +
-                    " --output_stdout --no_console_stats --exclude_dropped --v1_metrics --no_track_gpu --no_track_input" +
-                    " --timed 2 --terminate_after_timed --terminate_on_proc_exit --session_name " + session;
-                using (var process = new Process { StartInfo = StartInfo(arguments, true) })
-                {
-                    process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { data.Add(e.Data); };
-                    if (!process.Start()) return null;
-                    try
-                    {
-                        process.BeginOutputReadLine();
-                        process.BeginErrorReadLine();
-                        var elapsed = Stopwatch.StartNew();
-                        while (!process.WaitForExit(125))
-                        {
-                            if (stopped || elapsed.ElapsedMilliseconds >= CaptureTimeout) return null;
-                        }
-                        process.WaitForExit();
-                        return process.ExitCode == 0 ? data.Rate() : null;
-                    }
-                    finally
-                    {
-                        if (!process.HasExited) StopCapture(process);
-                    }
-                }
-            }
-            catch (Win32Exception) { return null; }
-            catch (IOException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
-            catch (InvalidOperationException) { return null; }
-        }
-
-        private ProcessStartInfo StartInfo(string arguments, bool readOutput)
-        {
-            string directory = Path.GetDirectoryName(collector);
-            var start = new ProcessStartInfo
-            {
-                FileName = collector,
-                Arguments = arguments,
-                WorkingDirectory = directory,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = readOutput,
-                RedirectStandardError = readOutput
-            };
-            start.EnvironmentVariables["TEMP"] = directory;
-            start.EnvironmentVariables["TMP"] = directory;
-            return start;
-        }
-
-        private void StopCapture(Process capture)
-        {
-            try
-            {
-                // Stop only the ETW session created by this monitor before terminating its reader.
-                using (var clean = Process.Start(StartInfo("--terminate_existing_session --session_name " + session, false)))
-                {
-                    if (clean != null && !clean.WaitForExit(800)) clean.Kill();
-                }
-            }
-            catch (InvalidOperationException) { }
-            catch (Win32Exception) { }
-            if (!capture.WaitForExit(500))
-            {
-                capture.Kill();
-                capture.WaitForExit(300);
-            }
         }
 
         private string PrepareCollector()
@@ -214,69 +139,13 @@ namespace AnbyPet
 
         public void Dispose()
         {
-            stopped = true;
-            if (request != null) request.Wait(1800);
+            Release();
+            frames.Dispose();
         }
 
-        private sealed class DisplayIntervals
-        {
-            private readonly int targetPid;
-            private readonly Dictionary<string, IntervalTotal> chains = new Dictionary<string, IntervalTotal>();
-            private int pidColumn = -1, chainColumn, timeColumn, columnCount;
-
-            internal DisplayIntervals(int pid) { targetPid = pid; }
-
-            internal void Add(string line)
-            {
-                if (string.IsNullOrEmpty(line)) return;
-                var columns = line.Split(',');
-                if (pidColumn < 0)
-                {
-                    int pid = Find(columns, "ProcessID");
-                    chainColumn = Find(columns, "SwapChainAddress");
-                    timeColumn = Find(columns, "msBetweenDisplayChange");
-                    if (pid < 0 || chainColumn < 0 || timeColumn < 0) return;
-                    pidColumn = pid;
-                    columnCount = columns.Length;
-                    return;
-                }
-                // PresentMon's process-name field can contain a comma. All tracked fields follow it.
-                int extra = columns.Length - columnCount;
-                int id;
-                double time;
-                if (extra < 0 || !int.TryParse(columns[pidColumn + extra], out id) || id != targetPid ||
-                    !double.TryParse(columns[timeColumn + extra], NumberStyles.Float, CultureInfo.InvariantCulture, out time) ||
-                    time <= 0 || double.IsNaN(time) || double.IsInfinity(time)) return;
-                string chain = columns[chainColumn + extra];
-                IntervalTotal total;
-                if (!chains.TryGetValue(chain, out total))
-                {
-                    total = new IntervalTotal();
-                    chains.Add(chain, total);
-                }
-                total.Frames++;
-                total.Milliseconds += time;
-            }
-
-            internal double? Rate()
-            {
-                var primary = chains.Values.OrderByDescending(chain => chain.Frames).FirstOrDefault();
-                return primary == null || primary.Frames < 3
-                    ? (double?)null : 1000.0 * primary.Frames / primary.Milliseconds;
-            }
-
-            private static int Find(string[] columns, string name)
-            {
-                return Array.FindIndex(columns, column => string.Equals(column, name, StringComparison.OrdinalIgnoreCase));
-            }
-
-            private sealed class IntervalTotal
-            {
-                internal int Frames;
-                internal double Milliseconds;
-            }
-        }
-
+        [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(int access, bool inherit, int pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool QueryFullProcessImageName(SafeProcessHandle process, int flags, StringBuilder name, ref int size);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
