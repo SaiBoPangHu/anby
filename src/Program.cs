@@ -14,9 +14,9 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: AssemblyTitle("AnbyPet")]
 [assembly: AssemblyProduct("AnbyPet")]
 [assembly: AssemblyDescription("Windows tray monitor and desktop pet")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
-[assembly: AssemblyInformationalVersion("1.4.1")]
+[assembly: AssemblyVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
+[assembly: AssemblyInformationalVersion("1.4.2")]
 
 namespace AnbyPet
 {
@@ -78,9 +78,8 @@ namespace AnbyPet
         private const int QuietInterval = 5000;
         private const int OpenInterval = 1000;
         private const int MouseBatteryInterval = 60000;
-        private const int CodexQuotaInterval = 60000;
-        private const int AntigravityCliOpenInterval = 60000;
-        private const int AntigravityCliQuietInterval = 300000;
+        private const int QuotaSpacing = 30000;
+        private int quotaInterval;
         private const int AntigravityRetryDelay = 15000;
         private static readonly TimeSpan ResetAnnouncementAge = TimeSpan.FromDays(2);
         private const string SettingsFile = "settings.json";
@@ -116,7 +115,7 @@ namespace AnbyPet
         private readonly HashSet<DesktopApp> appActions = new HashSet<DesktopApp>();
         private string codexIssue;
         private AntigravityReadResult antigravityAttempt;
-        private long nextProcesses, nextMouseBattery;
+        private long nextProcesses, nextAiTasks, nextMouseBattery;
         private bool disposed, monitoringVisible, mouseBatteryPending, aiTasksPending, autoPatrol;
         private DesktopPet pet;
         private AiTaskToast taskToast;
@@ -485,8 +484,6 @@ namespace AnbyPet
             {
                 monitoringVisible = visible;
                 timer.Interval = visible ? OpenInterval : QuietInterval;
-                antigravityCliPoll.Reschedule(clock.ElapsedMilliseconds,
-                    visible ? AntigravityCliOpenInterval : AntigravityCliQuietInterval, visible);
             }
             UpdateFullscreenTimer();
         }
@@ -530,24 +527,42 @@ namespace AnbyPet
         private void Sample()
         {
             long time = clock.ElapsedMilliseconds;
+            bool panelOpen = dashboard.MonitoringVisible;
+            int interval = QuotaInterval(panelOpen, pet != null && pet.Visible);
+            if (interval != quotaInterval)
+            {
+                quotaInterval = interval;
+                codexPoll.Reschedule(time, interval, panelOpen);
+                antigravityCliPoll.Reschedule(time, interval, panelOpen);
+                if (panelOpen) nextProcesses = nextAiTasks = 0;
+            }
             AnbyShared.FrameSample frame;
             readings.Fps = frameRate.Sample(dashboard.MonitoringVisible, out frame);
             if (time >= nextProcesses)
             {
+                var previous = readings.Providers;
                 readings.Providers = ProviderProcesses.Read(antigravityCli.ActivePid, codexAccount.ActivePid);
+                if (previous == null || previous.Codex != readings.Providers.Codex ||
+                    previous.Antigravity != readings.Providers.Antigravity) nextAiTasks = 0;
                 codexPoll.Observe(readings.Providers.Codex);
                 antigravityCachePoll.Observe(readings.Providers.Antigravity);
                 antigravityCliPoll.Observe(readings.Providers.Antigravity);
                 if (!readings.Providers.Codex) codexIssue = null;
                 if (!readings.Providers.Antigravity) antigravityAttempt = null;
-                nextProcesses = time + QuietInterval;
+                nextProcesses = time + AiTaskMonitor.ProcessIntervalMs(readings.TaskRows, panelOpen);
+            }
+            if (time >= nextAiTasks && !aiTasksPending)
+            {
+                nextAiTasks = time + QuietInterval;
                 SampleAiTasks();
             }
-            if (!appActions.Contains(DesktopApp.Codex)) ReadCodexQuota(time);
-            if (!appActions.Contains(DesktopApp.Antigravity))
-            {
+            bool allowAgy = !appActions.Contains(DesktopApp.Antigravity);
+            if (allowAgy)
                 ReadQuota(antigravityCachePoll, time, QuietInterval, delegate { return AntigravitySnapshots.Read(store); });
-                ReadAntigravityQuota(time);
+            switch (NextQuota(time, codexPoll, antigravityCliPoll, !appActions.Contains(DesktopApp.Codex), allowAgy))
+            {
+                case 1: ReadCodexQuota(time); break;
+                case 2: ReadAntigravityQuota(time); break;
             }
             SampleResetAnnouncements();
             ShowNextResetNotice(time);
@@ -661,8 +676,19 @@ namespace AnbyPet
             catch (Exception) { return; }
             finally { aiTasksPending = false; }
             if (disposed) return;
-            readings.TaskRows = result.Rows;
-            UpdateUi();
+            if (readings.Providers.Codex != providers.Codex || readings.Providers.Antigravity != providers.Antigravity)
+            {
+                nextAiTasks = 0;
+                return;
+            }
+            if (!readings.TaskRows.SequenceEqual(result.Rows))
+            {
+                readings.TaskRows = result.Rows;
+                nextProcesses = Math.Min(nextProcesses, clock.ElapsedMilliseconds +
+                    AiTaskMonitor.ProcessIntervalMs(result.Rows,
+                        dashboard.MonitoringVisible));
+                UpdateUi();
+            }
             UpdateTaskToast(result.Notices, result.Waiting);
             if (pet != null)
             {
@@ -742,13 +768,34 @@ namespace AnbyPet
             }
         }
 
+        private static int QuotaInterval(bool panel, bool petVisible)
+        {
+            return panel ? 60000 : petVisible ? 180000 : 300000;
+        }
+
+        // Local cached status is independent of the two expensive CLI requests.
+        // Dispatch one at a time. If a slow provider overruns the 30 s offset,
+        // the other waits for it to finish. Prefer the oldest deadline on a tie in demand.
+        private static int NextQuota(long now, QuotaPoll codex, QuotaPoll agy, bool allowCodex, bool allowAgy)
+        {
+            if (codex.Request != null || agy.Request != null) return 0;
+            bool first = allowCodex && codex.CanRead(now) &&
+                (agy.LastAttempt < 0 || now - agy.LastAttempt >= QuotaSpacing);
+            bool second = allowAgy && agy.CanRead(now) &&
+                (codex.LastAttempt < 0 || now - codex.LastAttempt >= QuotaSpacing);
+            if (first && second && codex.Next == agy.Next)
+                return codex.LastAttempt <= agy.LastAttempt ? 1 : 2;
+            if (first && (!second || codex.Next < agy.Next)) return 1;
+            return second ? 2 : 0;
+        }
+
         private void ReadCodexQuota(long time)
         {
             if (!codexPoll.CanRead(time)) return;
             var executable = readings.Providers.CodexExecutable;
             var previous = codexPoll.Latest;
             string issue = null;
-            ReadQuota(codexPoll, time, CodexQuotaInterval,
+            ReadQuota(codexPoll, time, quotaInterval,
                 delegate(CancellationToken token)
                 {
                     return codexAccount.Read(store, executable, token, out issue) ??
@@ -764,9 +811,8 @@ namespace AnbyPet
         {
             var poll = antigravityCliPoll;
             if (!poll.CanRead(time)) return;
-            int interval = monitoringVisible ? AntigravityCliOpenInterval : AntigravityCliQuietInterval;
             AntigravityReadResult attempt = null;
-            ReadQuota(poll, time, interval,
+            ReadQuota(poll, time, quotaInterval,
                 delegate(CancellationToken token)
                 {
                     attempt = antigravityCli.Query(store, token);
@@ -879,7 +925,7 @@ namespace AnbyPet
         {
             internal bool Active;
             internal long Next;
-            internal long LastAttempt;
+            internal long LastAttempt = -1;
             internal CancellationTokenSource Request;
             internal QuotaSnapshot Latest;
             private bool retryUsed;
@@ -911,9 +957,9 @@ namespace AnbyPet
             internal void Reschedule(long now, int interval, bool refreshOnOpen)
             {
                 if (!Active) return;
-                bool dueOnOpen = refreshOnOpen && Request == null && now - LastAttempt >= 30000;
-                Next = LastAttempt == 0 || dueOnOpen ? now : LastAttempt + interval;
-                if (retryDue != 0) Next = Math.Min(Next, retryDue);
+                bool dueOnOpen = refreshOnOpen && Request == null && now - LastAttempt >= QuotaSpacing;
+                Next = LastAttempt < 0 || dueOnOpen ? now : LastAttempt + interval;
+                if (retryDue != 0) Next = retryDue;
             }
 
             internal void Observe(bool active)
@@ -923,7 +969,7 @@ namespace AnbyPet
                 if (!active)
                 {
                     Latest = null;
-                    LastAttempt = 0;
+                    LastAttempt = -1;
                     ResetRetry();
                     if (Request != null) Request.Cancel();
                 }

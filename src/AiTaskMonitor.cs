@@ -58,6 +58,16 @@ namespace AnbyPet
         private readonly AntigravityTasks antigravity;
         private readonly DateTimeOffset started;
 
+        // Checking a known provider's files is independent of looking for new
+        // processes. Keep the five-second UI cadence for work and approvals.
+        internal static int ProcessIntervalMs(AiTaskRow[] rows, bool dashboardVisible)
+        {
+            if (dashboardVisible || rows == null) return 5000;
+            foreach (var row in rows)
+                if (row.Active || row.Attention) return 5000;
+            return 15000;
+        }
+
         internal AiTaskMonitor() : this(CodexSnapshots.Profile,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity"),
             DateTimeOffset.UtcNow) { }
@@ -114,17 +124,69 @@ namespace AnbyPet
                 DateTimeStyles.AssumeUniversal, out time);
         }
 
+        // Modification times alone can lag while SQLite has an open writer.
+        // Observe sidecar creation/growth, periodically force a real read, and
+        // never pin the application's database open between checks.
+        private sealed class DatabaseSnapshot
+        {
+            private readonly string path;
+            private readonly long[] values = new long[6];
+            private readonly DateTimeOffset captured;
+
+            private DatabaseSnapshot(string path, DateTimeOffset now)
+            {
+                this.path = path;
+                captured = now;
+            }
+
+            internal static DatabaseSnapshot Capture(string path, DateTimeOffset now)
+            {
+                if (string.IsNullOrEmpty(path)) return null;
+                try
+                {
+                    var snapshot = new DatabaseSnapshot(path, now);
+                    if (!snapshot.Record(path, 0)) return null;
+                    snapshot.Record(path + "-wal", 2);
+                    snapshot.Record(path + "-journal", 4);
+                    return snapshot;
+                }
+                catch (IOException) { return null; }
+                catch (UnauthorizedAccessException) { return null; }
+            }
+
+            private bool Record(string file, int slot)
+            {
+                var info = new FileInfo(file);
+                if (!info.Exists) return false;
+                values[slot] = info.Length;
+                values[slot + 1] = info.LastWriteTimeUtc.Ticks;
+                return true;
+            }
+
+            internal bool Matches(DatabaseSnapshot current, int maxSeconds)
+            {
+                if (current == null || path != current.path || current.captured < captured) return false;
+                // A WAL may reuse its already allocated space before the writer closes.
+                if (values[3] != 0 || values[5] != 0) maxSeconds = Math.Min(maxSeconds, 15);
+                return current.captured - captured < TimeSpan.FromSeconds(maxSeconds)
+                    && values.SequenceEqual(current.values);
+            }
+        }
+
         private sealed class CodexTasks
         {
             private const int TailLimit = 2 * 1024 * 1024;
             private const int FileLimit = 24;
-            private readonly string profile, sessions;
+            private readonly string profile, sessions, sessionPrefix;
             private readonly Dictionary<string, Trace> traces = new Dictionary<string, Trace>(StringComparer.OrdinalIgnoreCase);
             private readonly Dictionary<string, bool> roleCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             private readonly HashSet<string> announced = new HashSet<string>(StringComparer.Ordinal);
             private readonly Queue<string> announcedOrder = new Queue<string>();
             private byte[] buffer;
             private string index, lastStatus;
+            private DatabaseSnapshot snapshot;
+            private readonly List<string> indexed = new List<string>();
+            private readonly HashSet<string> sqlSubagents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             private DateTimeOffset lastTime;
             internal int Completions { get; private set; }
             internal bool Failed { get; private set; }
@@ -133,11 +195,50 @@ namespace AnbyPet
             {
                 this.profile = profile;
                 sessions = Path.Combine(profile, "sessions");
+                sessionPrefix = Path.GetFullPath(sessions).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             }
 
             internal void ClearActive()
             {
+                snapshot = null;
                 foreach (var trace in traces.Values) trace.Active = false;
+            }
+
+            private void RefreshIndex(DateTimeOffset now)
+            {
+                var current = DatabaseSnapshot.Capture(index, now);
+                if (snapshot != null && snapshot.Matches(current, traces.Values.Any(t => t.Active) ? 15 : 30)) return;
+                snapshot = null;
+                if (index == null)
+                {
+                    indexed.Clear();
+                    sqlSubagents.Clear();
+                    return;
+                }
+                // Keep the previous hints on a transient busy/locked response.
+                // Live rollouts and newly created files are checked on every poll.
+                var subagents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var parents = new List<string>();
+                bool rolesOk = TaskSqlite.Read(index, "SELECT rollout_path FROM threads WHERE COALESCE(source,'') LIKE '%subagent%' " +
+                    "ORDER BY updated_at DESC LIMIT 512", row =>
+                    {
+                        string sub = NormalizePath(TaskSqlite.Text(row, 0));
+                        if (sub != null) subagents.Add(sub);
+                    });
+                bool pathsOk = TaskSqlite.Read(index, "SELECT rollout_path FROM threads WHERE archived = 0 " +
+                    "AND COALESCE(source,'') NOT LIKE '%subagent%' ORDER BY updated_at DESC LIMIT 48",
+                    row => parents.Add(TaskSqlite.Text(row, 0)));
+                if (rolesOk)
+                {
+                    sqlSubagents.Clear();
+                    sqlSubagents.UnionWith(subagents);
+                }
+                if (pathsOk)
+                {
+                    indexed.Clear();
+                    indexed.AddRange(parents);
+                }
+                if (rolesOk && pathsOk) snapshot = current;
             }
 
             internal AiTaskRow Read(DateTimeOffset now, DateTimeOffset started)
@@ -146,36 +247,31 @@ namespace AnbyPet
                 Failed = false;
                 if (!Directory.Exists(sessions)) return Status("Codex", false, 0, null, default(DateTimeOffset), now);
                 var files = new Dictionary<string, FileInfo>(StringComparer.OrdinalIgnoreCase);
-                var sqlSubagents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
                     if (index == null || !File.Exists(index))
                         index = Directory.EnumerateFiles(profile, "state_*.sqlite")
                             .OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
-                    if (index != null)
-                    {
-                        TaskSqlite.Read(index, "SELECT rollout_path FROM threads WHERE COALESCE(source,'') LIKE '%subagent%' " +
-                            "ORDER BY updated_at DESC LIMIT 512",
-                            row =>
-                            {
-                                string sub = NormalizePath(TaskSqlite.Text(row, 0));
-                                if (sub != null) sqlSubagents.Add(sub);
-                            });
-                        TaskSqlite.Read(index, "SELECT rollout_path FROM threads WHERE archived = 0 " +
-                            "AND COALESCE(source,'') NOT LIKE '%subagent%' ORDER BY updated_at DESC LIMIT 48",
-                            row => AddFile(files, sqlSubagents, TaskSqlite.Text(row, 0), now));
-                    }
+                    RefreshIndex(now);
+                    foreach (var path in indexed) AddFile(files, path, now);
 
                     for (int day = -1; day <= 2; day++)
                     {
                         string folder = Path.Combine(sessions, now.LocalDateTime.Date.AddDays(-day)
                             .ToString("yyyy'/'MM'/'dd", CultureInfo.InvariantCulture).Replace('/', '\\'));
-                        if (Directory.Exists(folder))
-                            foreach (var path in Directory.EnumerateFiles(folder, "rollout-*.jsonl"))
-                                AddFile(files, sqlSubagents, path, now);
+                        var directory = new DirectoryInfo(folder);
+                        if (directory.Exists)
+                            foreach (var file in directory.EnumerateFiles("rollout-*.jsonl"))
+                            {
+                                // Directory enumeration already supplied the metadata. Avoid
+                                // another round trip for every archived file and duplicate.
+                                if (files.ContainsKey(file.FullName)) continue;
+                                if (traces.ContainsKey(file.FullName)) file.Refresh();
+                                AddCandidate(files, file, now, false);
+                            }
                     }
                     foreach (var old in traces.Where(pair => pair.Value.Active))
-                        AddFile(files, sqlSubagents, old.Key, now, true);
+                        if (!files.ContainsKey(old.Key)) AddFile(files, old.Key, now, true);
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
@@ -224,22 +320,25 @@ namespace AnbyPet
                 catch (NotSupportedException) { return null; }
             }
 
-            private void AddFile(Dictionary<string, FileInfo> files, HashSet<string> sqlSubagents, string path,
+            private void AddCandidate(Dictionary<string, FileInfo> files, FileInfo file, DateTimeOffset now, bool keepActive)
+            {
+                if (sqlSubagents.Contains(file.FullName) ||
+                    !file.FullName.StartsWith(sessionPrefix, StringComparison.OrdinalIgnoreCase) ||
+                    !file.Name.StartsWith("rollout-", StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(file.Extension, ".jsonl", StringComparison.OrdinalIgnoreCase) || !file.Exists ||
+                    (file.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                    (!keepActive && file.LastWriteTimeUtc < now.UtcDateTime.AddHours(-24))) return;
+                files[file.FullName] = file;
+            }
+
+            private void AddFile(Dictionary<string, FileInfo> files, string path,
                 DateTimeOffset now, bool keepActive = false)
             {
                 if (string.IsNullOrEmpty(path)) return;
                 try
                 {
                     if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) path = path.Substring(4);
-                    var file = new FileInfo(path);
-                    if (sqlSubagents.Contains(file.FullName)) return;
-                    if (!file.FullName.StartsWith(Path.GetFullPath(sessions).TrimEnd(Path.DirectorySeparatorChar) +
-                        Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                        !file.Name.StartsWith("rollout-", StringComparison.OrdinalIgnoreCase) ||
-                        !string.Equals(file.Extension, ".jsonl", StringComparison.OrdinalIgnoreCase) || !file.Exists ||
-                        (file.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                        (!keepActive && file.LastWriteTimeUtc < now.UtcDateTime.AddHours(-24))) return;
-                    files[file.FullName] = file;
+                    AddCandidate(files, new FileInfo(path), now, keepActive);
                 }
                 catch (ArgumentException) { }
                 catch (NotSupportedException) { }
@@ -364,6 +463,7 @@ namespace AnbyPet
             private const ulong TerminationUserCanceled = 2;
 
             private readonly string database;
+            private DatabaseSnapshot snapshot;
             private readonly Dictionary<string, Summary> previous = new Dictionary<string, Summary>(StringComparer.Ordinal);
             private DateTimeOffset lastTime;
             private string lastStatus;
@@ -375,6 +475,7 @@ namespace AnbyPet
 
             internal void ClearActive()
             {
+                snapshot = null;
                 foreach (var summary in previous.Values) { summary.Active = false; summary.Pending = false; }
                 Waiting = new AiTaskWaiting[0];
             }
@@ -383,6 +484,10 @@ namespace AnbyPet
             {
                 Completions = 0;
                 Failed = false;
+                var current = DatabaseSnapshot.Capture(database, now);
+                if (snapshot != null && snapshot.Matches(current, 30))
+                    return Status("反重力", true, 0, lastStatus, lastTime, now);
+                snapshot = null;
                 var rows = new List<Summary>();
                 bool readable = TaskSqlite.Read(database, "SELECT conversation_id,status,not_fully_idle,killed," +
                     "last_user_input_step_index,last_user_input_time,last_modified_time,step_count,title,preview,raw_summary " +
@@ -471,6 +576,10 @@ namespace AnbyPet
                 var seen = new HashSet<string>(rows.Select(row => row.Id), StringComparer.Ordinal);
                 foreach (var id in previous.Keys.Where(id => !seen.Contains(id)).ToArray()) previous.Remove(id);
                 Waiting = waiting.ToArray();
+                // A newly discovered short turn needs a second stable reading
+                // even if no more bytes are appended to the SQLite database.
+                if (activeCount == 0 && rows.All(row => row.Idle && (!row.Pending || row.Reported)))
+                    snapshot = current;
                 return Status("反重力", rows.Count == 0 || rows.Any(row => row.Idle || row.Active), activeCount, lastStatus,
                     lastTime, now, waiting.Count);
             }

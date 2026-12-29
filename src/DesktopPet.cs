@@ -82,8 +82,8 @@ namespace AnbyPet
             {
                 if (!IsHandleCreated)
                 {
-                    var display = PetDisplays.AtCursor();
-                    if (display.Handle != IntPtr.Zero) Bounds = Corner(display, false, Rectangle.Empty);
+                    var display = PetDisplays.Primary();
+                    if (display.Handle != IntPtr.Zero) Bounds = BottomLeftCorner(display, Rectangle.Empty);
                 }
                 if (Visible)
                 {
@@ -479,7 +479,7 @@ namespace AnbyPet
             {
                 if (returnBounds.HasValue && destinationArea == secondary.WorkArea && destinationObstacle == occupied) return;
                 var previous = returnBounds ?? PetDisplays.WindowBounds(Handle);
-                if (!previous.IsEmpty && DrawSprite(Corner(secondary, true, occupied)))
+                if (!previous.IsEmpty && DrawSprite(BottomLeftCorner(secondary, occupied)))
                 {
                     returnBounds = previous;
                     destinationArea = secondary.WorkArea;
@@ -496,15 +496,13 @@ namespace AnbyPet
             }
         }
 
-        private static Rectangle Corner(PetDisplays.Display display, bool left, Rectangle occupied)
+        private static Rectangle BottomLeftCorner(PetDisplays.Display display, Rectangle occupied)
         {
             var work = display.WorkArea;
             double scale = display.Scale();
             var size = SpriteSize(work, scale);
             int inset = Scaled(16, scale);
-            if (left) return PetDisplays.BottomLeft(work, size, inset, occupied);
-            var position = new Point(work.Right - size.Width - Scaled(26, scale), work.Bottom - size.Height - inset);
-            return PetDisplays.Fit(work, position, size);
+            return PetDisplays.BottomLeft(work, size, inset, occupied);
         }
 
         private static Size SpriteSize(Rectangle work, double scale)
