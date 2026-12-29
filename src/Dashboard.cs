@@ -1,15 +1,13 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Globalization;
+using System.Text;
 using System.Windows.Forms;
 
 namespace AnbyPet
 {
     internal sealed class PanelData
     {
-        internal double? Fps;
-        internal MouseBatteryReading? MouseBattery;
         internal AiTaskRow[] TaskRows = AiTaskMonitor.InitialRows;
         internal RunningProviders Providers = new RunningProviders();
         internal QuotaSnapshot Codex, Antigravity;
@@ -20,26 +18,26 @@ namespace AnbyPet
 
     internal sealed class Dashboard : Form
     {
-        private const int CaptionHeight = 32;
-        private const int MaximumBoardHeight = 510;
+        private const int CaptionHeight = 43;
+        private const int FooterHeight = 54;
+        private const int PanelWidth = 408;
+        private const int MaximumBoardHeight = 470;
         private const int ScrollBarWidth = 16;
         private const int ScrollLineHeight = 24;
         private readonly Panel viewport;
         private readonly Board board;
-        private readonly PanelClock clockView;
+        private readonly TableLayoutPanel footer;
         private readonly DashboardScrollBar scrollBar;
         private readonly Button close;
-        private readonly Button actions;
-        private readonly ContextMenuStrip applicationMenu;
-        private readonly PanelMenu petActionMenu, announcementMenu;
+        private readonly PanelMenu applicationMenu, petActionMenu, announcementMenu;
         private readonly Func<Rectangle> petBounds;
-        private readonly Font closeFont = new Font("Segoe UI", 13);
+        private Font closeFont, commandFont;
+        private double layoutScale;
         private Rectangle? returnBounds;
-        private bool dragging, watchingMouse, showingClock;
+        private bool dragging, watchingMouse;
         private int wheelRemainder;
-        private bool passiveOpening;
 
-        internal Dashboard(Icon icon, ContextMenuStrip applicationMenu, PanelMenu petActionMenu,
+        internal Dashboard(Icon icon, PanelMenu applicationMenu, PanelMenu petActionMenu,
             PanelMenu announcementMenu, Func<Rectangle> petBounds)
         {
             this.applicationMenu = applicationMenu;
@@ -54,72 +52,81 @@ namespace AnbyPet
             MaximizeBox = false;
             MinimizeBox = false;
             TopMost = true;
-            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleMode = AutoScaleMode.None;
             BackColor = Board.Canvas;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
-            ClientSize = new Size(420, MaximumBoardHeight + CaptionHeight + 2);
-            Padding = new Padding(1, CaptionHeight + 1, 1, 1);
+            ClientSize = new Size(PanelWidth, MaximumBoardHeight + CaptionHeight + FooterHeight + 2);
             viewport = new Panel { Dock = DockStyle.Fill, BackColor = Board.Canvas };
-            board = new Board(icon, announcementMenu, delegate { SetClockPage(true); });
+            board = new Board();
             scrollBar = new DashboardScrollBar();
             viewport.Controls.Add(board);
             viewport.Controls.Add(scrollBar);
             scrollBar.BringToFront();
             Controls.Add(viewport);
-            clockView = new PanelClock { Dock = DockStyle.Fill, Visible = false };
-            clockView.BackRequested += delegate { SetClockPage(false); };
-            Controls.Add(clockView);
+            footer = new TableLayoutPanel
+            {
+                Dock = DockStyle.Bottom,
+                BackColor = Board.Canvas,
+                ColumnCount = 3,
+                RowCount = 1
+            };
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
+            footer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            footer.Controls.Add(MenuButton("desktopActions", "桌宠动作", petActionMenu), 0, 0);
+            footer.Controls.Add(MenuButton("appManagement", "应用管理", applicationMenu), 1, 0);
+            footer.Controls.Add(MenuButton("quotaAnnouncements", "额度重置公告", announcementMenu), 2, 0);
+            footer.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Board.Divider)) e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
+            };
+            Controls.Add(footer);
             close = new Button
             {
                 Text = "×",
-                AccessibleName = "关闭监测面板",
-                Font = closeFont,
+                AccessibleName = "关闭安比面板",
                 FlatStyle = FlatStyle.Flat,
                 UseVisualStyleBackColor = false,
                 ForeColor = Board.Muted,
                 BackColor = Board.Canvas,
+                Cursor = Cursors.Hand,
                 Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Bounds = new Rectangle(ClientSize.Width - 38, 3, 34, 26)
+                TabIndex = 1
             };
             close.FlatAppearance.BorderSize = 0;
             close.FlatAppearance.MouseOverBackColor = Board.Divider;
             close.FlatAppearance.MouseDownBackColor = Board.Surface;
             close.Click += delegate { Hide(); };
             Controls.Add(close);
-            var applications = CaptionMenuButton("应用管理", close.Left, button => applicationMenu.Show(button,
-                new Point(button.Width, button.Height), ToolStripDropDownDirection.BelowLeft));
-            actions = CaptionMenuButton("桌宠动作", applications.Left, petActionMenu.ShowFrom);
+            SetLayoutScale(1);
             viewport.Resize += delegate { FitBoard(); };
-            viewport.VisibleChanged += CheckMonitoring;
-            Resize += CheckMonitoring;
             scrollBar.ValueChanged += delegate { board.Top = -scrollBar.Value; };
         }
 
-        private Button CaptionMenuButton(string label, int right, Action<Button> onClick)
+        private Button MenuButton(string name, string label, PanelMenu menu)
         {
-            var button = new Button
+            var button = new ActionButton(menu)
             {
-                Text = label,
-                Font = board.LabelFont,
+                Name = name,
+                Text = label + "  ▾",
+                AccessibleName = label,
                 FlatStyle = FlatStyle.Flat,
                 UseVisualStyleBackColor = false,
-                ForeColor = Board.Muted,
+                ForeColor = Board.Ink,
                 BackColor = Board.Canvas,
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Bounds = new Rectangle(right - 78, 4, 74, 24)
+                Cursor = Cursors.Hand,
+                Dock = DockStyle.Fill
             };
-            button.FlatAppearance.BorderColor = Board.Divider;
-            button.FlatAppearance.MouseOverBackColor = Board.Divider;
-            button.FlatAppearance.MouseDownBackColor = Board.Surface;
-            button.Click += delegate { onClick(button); };
-            Controls.Add(button);
+            button.Click += delegate { menu.ShowFrom(button); };
             return button;
         }
 
+        private bool passiveOpening;
         protected override bool ShowWithoutActivation { get { return passiveOpening || base.ShowWithoutActivation; } }
+
         internal void Open(PanelData data, PetDisplays.Display display, bool activate = true)
         {
-            SetClockPage(false);
             UpdateReadings(data);
             using (PetDisplays.PhysicalCoordinates.Enter())
             {
@@ -128,7 +135,6 @@ namespace AnbyPet
                     display = returnBounds.HasValue ? PetDisplays.ForBounds(PetDisplays.WindowBounds(Handle)) : PetDisplays.AtCursor();
                 if (display.Handle != IntPtr.Zero)
                 {
-                    if (!Visible) Height = PanelHeight(display.WorkArea);
                     var bounds = PetDisplays.WindowBounds(Handle);
                     var occupied = petBounds();
                     Point? restore = !fromPet && returnBounds.HasValue ? (Point?)bounds.Location : null;
@@ -146,6 +152,8 @@ namespace AnbyPet
                     finally { passiveOpening = false; }
                 }
             }
+            FitBoard();
+            FitContentHeight();
             if (activate) Activate();
         }
 
@@ -153,29 +161,8 @@ namespace AnbyPet
         {
             int previousHeight = board.Height;
             board.UpdateReadings(data);
-            if (Visible && !showingClock && board.Height != previousHeight) FitContentHeight();
             FitBoard();
-        }
-
-        internal bool MonitoringVisible { get { return viewport.Visible && WindowState != FormWindowState.Minimized; } }
-        internal string FrameDisplay { get { return board.FrameDisplay; } }
-        internal event Action MonitoringSuspended;
-
-        private void CheckMonitoring(object sender, EventArgs e)
-        {
-            var suspended = MonitoringSuspended;
-            if (!MonitoringVisible && suspended != null) suspended();
-        }
-
-        private void SetClockPage(bool show)
-        {
-            if (showingClock == show) return;
-            showingClock = show;
-            viewport.Visible = !show;
-            clockView.Visible = show;
-            clockView.SetActive(Visible && show);
-            if (Visible) FitContentHeight();
-            if (!show && Visible) board.FocusClock();
+            if (Visible && board.Height != previousHeight) FitContentHeight();
         }
 
         private void FitContentHeight()
@@ -194,8 +181,30 @@ namespace AnbyPet
 
         private int PanelHeight(Rectangle area)
         {
-            int content = showingClock ? clockView.ContentHeight : Math.Min(board.Height, MaximumBoardHeight);
-            return Math.Min(Padding.Vertical + content, Math.Max(180, area.Height - 24));
+            int content = Math.Min(board.Height, board.Pixels(MaximumBoardHeight));
+            return Math.Min(Padding.Vertical + footer.Height + content, Math.Max(1, area.Height - board.Pixels(24)));
+        }
+
+        private void SetLayoutScale(double scale)
+        {
+            if (layoutScale == scale) return;
+            layoutScale = scale;
+            board.SetScale(scale);
+            Padding = new Padding(1, board.Pixels(CaptionHeight) + 1, 1, 1);
+            footer.Height = board.Pixels(FooterHeight);
+            footer.Padding = new Padding(board.Pixels(12), board.Pixels(7), board.Pixels(12), board.Pixels(8));
+            var oldCloseFont = closeFont;
+            var oldCommandFont = commandFont;
+            closeFont = new Font("Segoe UI", board.Pixels(17), FontStyle.Regular, GraphicsUnit.Pixel);
+            commandFont = PetTheme.Font(board.Pixels(12), FontStyle.Regular);
+            close.Font = closeFont;
+            footer.Font = commandFont;
+            foreach (Control button in footer.Controls)
+                button.Margin = new Padding(board.Pixels(3), board.Pixels(2), board.Pixels(3), board.Pixels(2));
+            close.SetBounds(ClientSize.Width - board.Pixels(41), board.Pixels(6), board.Pixels(33), board.Pixels(30));
+            if (oldCloseFont != null) oldCloseFont.Dispose();
+            if (oldCommandFont != null) oldCommandFont.Dispose();
+            UpdateWindowShape();
         }
 
         internal void PlaceForFullscreen(PetDisplays.Display secondary)
@@ -235,23 +244,14 @@ namespace AnbyPet
         private bool MoveToDisplay(PetDisplays.Display display, Rectangle current, Point? restore,
             bool alignRight = false, Rectangle occupied = default(Rectangle))
         {
-            var source = PetDisplays.ForBounds(current);
-            var size = current.Size;
-            double scale = display.Scale();
-            if (source.Handle != IntPtr.Zero && source.Handle != display.Handle)
-            {
-                // Windows rescales this panel when it crosses displays. Measure its new bounds after the move.
-                double ratio = scale / source.Scale();
-                size = new Size((int)Math.Round(size.Width * ratio), (int)Math.Round(size.Height * ratio));
-            }
-            int inset = (int)Math.Round(16 * scale, MidpointRounding.AwayFromZero);
             var work = display.WorkArea;
-            var point = Placement(work, size, inset, restore, alignRight, occupied);
-            if (point != current.Location && !PetDisplays.MoveWindow(Handle, point)) return false;
-            var placed = PetDisplays.WindowBounds(Handle);
-            if (placed.IsEmpty) return false;
-            var adjusted = Placement(work, placed.Size, inset, restore, alignRight, occupied);
-            return adjusted == placed.Location || PetDisplays.MoveWindow(Handle, adjusted);
+            if (work.IsEmpty) return false;
+            SetLayoutScale(display.Scale());
+            var size = new Size(Math.Min(work.Width, board.Pixels(PanelWidth)), PanelHeight(work));
+            var point = Placement(work, size, board.Pixels(16), restore, alignRight, occupied);
+            var target = new Rectangle(point, size);
+            if (target != current) SetBounds(point.X, point.Y, size.Width, size.Height);
+            return PetDisplays.WindowBounds(Handle) == target;
         }
 
         private static Point Placement(Rectangle work, Size size, int inset, Point? restore, bool alignRight,
@@ -296,7 +296,7 @@ namespace AnbyPet
             int height = viewport.ClientSize.Height;
             int width = viewport.ClientSize.Width;
             bool overflow = board.Height > height;
-            int railWidth = overflow ? Math.Min(ScrollBarWidth, width) : 0;
+            int railWidth = overflow ? Math.Min(board.Pixels(ScrollBarWidth), width) : 0;
             board.Width = Math.Max(1, width - railWidth);
             scrollBar.SetBounds(width - railWidth, 0, railWidth, height);
             scrollBar.SetRange(board.Height, height);
@@ -306,13 +306,38 @@ namespace AnbyPet
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            var bounds = new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var pen = new Pen(Board.Divider))
+            using (var outline = PetTheme.RoundedRectangle(bounds, board.Pixels(13)))
             {
-                e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+                e.Graphics.DrawPath(pen, outline);
                 e.Graphics.DrawLine(pen, 1, Padding.Top - 1, ClientSize.Width - 2, Padding.Top - 1);
             }
-            Board.Draw(e.Graphics, Text, board.LabelFont, Board.Muted,
-                new Rectangle(16, 1, Math.Max(0, actions.Left - 20), Padding.Top - 1));
+            int titleInset = board.Pixels(16);
+            int iconSize = board.Pixels(22);
+            Rectangle iconBounds = new Rectangle(titleInset, (Padding.Top - iconSize) / 2, iconSize, iconSize);
+            e.Graphics.DrawIcon(Icon, iconBounds);
+            int labelLeft = iconBounds.Right + board.Pixels(9);
+            Board.Draw(e.Graphics, Text, board.LabelFont, Board.Ink,
+                new Rectangle(labelLeft, 1, Math.Max(0, close.Left - labelLeft - board.Pixels(4)), Padding.Top - 1));
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            UpdateWindowShape();
+        }
+
+        private void UpdateWindowShape()
+        {
+            if (board == null || ClientSize.Width <= 1 || ClientSize.Height <= 1) return;
+            using (var outline = PetTheme.RoundedRectangle(ClientRectangle, board.Pixels(13)))
+            {
+                var old = Region;
+                Region = new Region(outline);
+                if (old != null) old.Dispose();
+            }
         }
 
         protected override void WndProc(ref Message message)
@@ -335,13 +360,19 @@ namespace AnbyPet
             if (message.Msg == 0x0232)
             {
                 dragging = false;
-                AvoidPet();
+                using (PetDisplays.PhysicalCoordinates.Enter())
+                {
+                    var bounds = PetDisplays.WindowBounds(Handle);
+                    var display = PetDisplays.ForBounds(bounds);
+                    if (display.Handle != IntPtr.Zero)
+                        MoveToDisplay(display, bounds, bounds.Location, occupied: petBounds());
+                }
             }
             base.WndProc(ref message);
-            if (message.Msg != hitTest || message.Result != (IntPtr)client || actions == null) return;
+            if (message.Msg != hitTest || message.Result != (IntPtr)client || close == null) return;
             long position = message.LParam.ToInt64();
             var point = PointToClient(new Point(unchecked((short)position), unchecked((short)(position >> 16))));
-            if (point.Y >= 0 && point.Y < Padding.Top && point.X >= 0 && point.X < actions.Left)
+            if (point.Y >= 0 && point.Y < Padding.Top && point.X >= 0 && point.X < close.Left)
                 message.Result = (IntPtr)caption;
         }
 
@@ -368,7 +399,6 @@ namespace AnbyPet
 
         protected override void OnVisibleChanged(EventArgs e)
         {
-            if (clockView != null) clockView.SetActive(Visible && showingClock);
             if (Visible)
             {
                 if (!watchingMouse) watchingMouse = RawMouse.Listen(Handle);
@@ -399,10 +429,10 @@ namespace AnbyPet
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             int lines = SystemInformation.MouseWheelScrollLines;
-            if (!showingClock && scrollBar.Maximum > 0 && lines != 0)
+            if (scrollBar.Maximum > 0 && lines != 0)
             {
                 const int deltaPerNotch = 120;
-                int step = lines < 0 ? viewport.ClientSize.Height : lines * ScrollLineHeight;
+                int step = lines < 0 ? viewport.ClientSize.Height : lines * board.Pixels(ScrollLineHeight);
                 int delta = e.Delta * step + wheelRemainder;
                 wheelRemainder = delta % deltaPerNotch;
                 scrollBar.ScrollTo(scrollBar.Value - delta / deltaPerNotch);
@@ -414,18 +444,18 @@ namespace AnbyPet
 
         protected override bool ProcessCmdKey(ref Message message, Keys keyData)
         {
-            if (showingClock)
+            if (keyData == Keys.Escape)
             {
-                if (keyData != Keys.Escape) return base.ProcessCmdKey(ref message, keyData);
-                SetClockPage(false);
+                Hide();
                 return true;
             }
             if (scrollBar.Maximum == 0) return base.ProcessCmdKey(ref message, keyData);
-            int page = Math.Max(ScrollLineHeight, viewport.ClientSize.Height - ScrollLineHeight);
+            int line = board.Pixels(ScrollLineHeight);
+            int page = Math.Max(line, viewport.ClientSize.Height - line);
             switch (keyData)
             {
-                case Keys.Up: scrollBar.ScrollTo(scrollBar.Value - ScrollLineHeight); break;
-                case Keys.Down: scrollBar.ScrollTo(scrollBar.Value + ScrollLineHeight); break;
+                case Keys.Up: scrollBar.ScrollTo(scrollBar.Value - line); break;
+                case Keys.Down: scrollBar.ScrollTo(scrollBar.Value + line); break;
                 case Keys.PageUp: scrollBar.ScrollTo(scrollBar.Value - page); break;
                 case Keys.PageDown: scrollBar.ScrollTo(scrollBar.Value + page); break;
                 case Keys.Home: scrollBar.ScrollTo(0); break;
@@ -448,82 +478,66 @@ namespace AnbyPet
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) closeFont.Dispose();
+            if (disposing)
+            {
+                closeFont.Dispose();
+                commandFont.Dispose();
+            }
             base.Dispose(disposing);
         }
-    }
 
-    internal sealed class PanelMenu : ContextMenuStrip
-    {
-        private Control anchor;
-
-        internal PanelMenu(string label)
+        private sealed class ActionButton : Button
         {
-            AccessibleName = label;
-            ShowImageMargin = false;
-            BackColor = Board.Canvas;
-            ForeColor = Board.Ink;
-            Renderer = new MenuRenderer();
-        }
+            private readonly PanelMenu menu;
+            private bool hovering;
 
-        internal void ShowFrom(Control button)
-        {
-            anchor = button;
-            using (PetDisplays.PhysicalCoordinates.Enter())
-                Show(button, new Point(button.Width, button.Height), ToolStripDropDownDirection.BelowLeft);
-        }
-
-        protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
-        {
-            if (anchor != null && anchor.IsHandleCreated)
+            internal ActionButton(PanelMenu menu)
             {
-                using (PetDisplays.PhysicalCoordinates.Enter())
+                this.menu = menu;
+                SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                menu.Opened += MenuChanged;
+                menu.Closed += MenuClosed;
+            }
+
+            private void MenuChanged(object sender, EventArgs e) { Invalidate(); }
+            private void MenuClosed(object sender, ToolStripDropDownClosedEventArgs e) { Invalidate(); }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                base.OnMouseEnter(e);
+                hovering = true;
+                Invalidate();
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                hovering = false;
+                Invalidate();
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                int radius = Math.Max(1, ClientSize.Height / 4);
+                bool active = menu.Visible;
+                Color fill = hovering || active ? PetTheme.Raised : Board.Surface;
+                Color border = active || (Focused && ShowFocusCues) ? Board.Lime : Board.Divider;
+                e.Graphics.Clear(Board.Canvas);
+                PetTheme.DrawCard(e.Graphics, ClientRectangle, radius, fill, border);
+                TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Enabled ? ForeColor : Board.Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
                 {
-                    var button = PetDisplays.WindowBounds(anchor.Handle);
-                    var work = PetDisplays.ForBounds(button).WorkArea;
-                    if (!work.IsEmpty)
-                    {
-                        var size = new Size(Math.Min(width, work.Width), Math.Min(height, work.Height));
-                        const int gap = 3;
-                        int top = button.Bottom + gap;
-                        if (top + size.Height > work.Bottom) top = button.Top - gap - size.Height;
-                        var bounds = PetDisplays.Fit(work, new Point(button.Right - size.Width, top), size);
-                        base.SetBoundsCore(bounds.X, bounds.Y, bounds.Width, bounds.Height, specified);
-                        return;
-                    }
+                    menu.Opened -= MenuChanged;
+                    menu.Closed -= MenuClosed;
                 }
+                base.Dispose(disposing);
             }
-            base.SetBoundsCore(x, y, width, height, specified);
-        }
-
-        protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
-        {
-            anchor = null;
-            base.OnClosed(e);
-        }
-
-        private sealed class MenuRenderer : ToolStripProfessionalRenderer
-        {
-            internal MenuRenderer() : base(new MenuColors()) { RoundedEdges = false; }
-
-            protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
-            {
-                using (var fill = new SolidBrush(Board.Canvas)) e.Graphics.FillRectangle(fill, e.AffectedBounds);
-            }
-
-            protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
-            {
-                e.ArrowColor = Board.Muted;
-                base.OnRenderArrow(e);
-            }
-        }
-
-        private sealed class MenuColors : ProfessionalColorTable
-        {
-            public override Color ToolStripDropDownBackground { get { return Board.Canvas; } }
-            public override Color MenuBorder { get { return Board.Divider; } }
-            public override Color MenuItemBorder { get { return Board.Divider; } }
-            public override Color MenuItemSelected { get { return Board.Surface; } }
         }
     }
 
@@ -653,115 +667,49 @@ namespace AnbyPet
 
     internal sealed class Board : Control
     {
-        internal static readonly Color Canvas = Color.FromArgb(21, 26, 24);
-        internal static readonly Color Surface = Color.FromArgb(34, 41, 37);
-        internal static readonly Color Ink = Color.FromArgb(244, 248, 242);
-        internal static readonly Color Muted = Color.FromArgb(168, 185, 171);
-        internal static readonly Color Lime = Color.FromArgb(211, 250, 111);
-        internal static readonly Color Amber = Color.FromArgb(255, 204, 129);
-        internal static readonly Color Divider = Color.FromArgb(54, 65, 57);
+        internal static readonly Color Canvas = PetTheme.Canvas;
+        internal static readonly Color Surface = PetTheme.Surface;
+        internal static readonly Color Ink = PetTheme.Ink;
+        internal static readonly Color Muted = PetTheme.Muted;
+        internal static readonly Color Lime = PetTheme.Lime;
+        internal static readonly Color Amber = PetTheme.Amber;
+        internal static readonly Color Divider = PetTheme.Divider;
         private const int Inset = 16;
-        private const int CardGap = 8;
-        private const int QuotaHeadingTop = 149;
-        private const TextFormatFlags CellFlags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+        private const int SectionHeight = 39;
+        private const int CardGap = 10;
+        private const int ProviderHeaderHeight = 39;
+        private const int NoteHeight = 27;
+        private const int QuotaRowHeight = 40;
+        private const int CardBottom = 8;
+        private static readonly TextFormatFlags CellFlags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
             TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-        private readonly Font title = new Font("Microsoft YaHei UI", 16, FontStyle.Bold);
-        private readonly Font heading = new Font("Microsoft YaHei UI", 10, FontStyle.Bold);
-        private readonly Font number = new Font("Segoe UI", 18, FontStyle.Bold);
-        private readonly Font small = new Font("Microsoft YaHei UI", 9);
-        private readonly Icon idleAnby;
-        private readonly Button announcements, monitorClock;
+        private Font title, label, value, note;
+        private double scale;
         private PanelData data = new PanelData();
 
-        private string BatteryStatus
-        {
-            get
-            {
-                if (!data.MouseBattery.HasValue) return "读取中";
-                var reading = data.MouseBattery.Value;
-                if (reading.Percent.HasValue) return reading.Percent.Value.ToString(CultureInfo.CurrentCulture) + "%";
-                return reading.Detected ? "暂无读数" : "未检测到";
-            }
-        }
+        internal Font LabelFont { get { return label; } }
 
-        internal Font LabelFont { get { return small; } }
-
-        internal Board(Icon icon, PanelMenu announcementMenu, Action showClock)
+        internal Board()
         {
-            idleAnby = new Icon(icon, 48, 48);
             BackColor = Canvas;
+            AccessibleName = "AI 额度";
+            AccessibleRole = AccessibleRole.Pane;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
-            monitorClock = new Button
-            {
-                Name = "monitorClock",
-                AccessibleName = "打开时钟与计时器",
-                TextAlign = ContentAlignment.MiddleRight,
-                Cursor = Cursors.Hand,
-                Font = title,
-                FlatStyle = FlatStyle.Flat,
-                UseVisualStyleBackColor = false,
-                ForeColor = Muted,
-                BackColor = Canvas
-            };
-            monitorClock.FlatAppearance.BorderSize = 0;
-            monitorClock.FlatAppearance.MouseOverBackColor = Surface;
-            monitorClock.FlatAppearance.MouseDownBackColor = Divider;
-            monitorClock.Click += delegate { showClock(); };
-            UpdateClock();
-            Controls.Add(monitorClock);
-            announcements = new Button
-            {
-                Text = "额度重置公告",
-                Font = small,
-                FlatStyle = FlatStyle.Flat,
-                UseVisualStyleBackColor = false,
-                ForeColor = Lime,
-                BackColor = Surface,
-                Size = new Size(104, 23)
-            };
-            announcements.FlatAppearance.BorderColor = Divider;
-            announcements.FlatAppearance.MouseOverBackColor = Divider;
-            announcements.FlatAppearance.MouseDownBackColor = Canvas;
-            announcements.Click += delegate { announcementMenu.ShowFrom(announcements); };
-            Controls.Add(announcements);
-            PositionButtons();
+            SetScale(1);
         }
 
-        protected override void OnSizeChanged(EventArgs e)
-        {
-            base.OnSizeChanged(e);
-            if (announcements != null) PositionButtons();
-        }
+        internal int Pixels(int size) { return (int)Math.Round(size * scale, MidpointRounding.AwayFromZero); }
 
-        private void PositionButtons()
+        internal void SetScale(double next)
         {
-            int clockWidth = Math.Max(0, (ClientSize.Width - 2 * Inset) * 2 / 5);
-            monitorClock.SetBounds(ClientSize.Width - Inset - clockWidth, 10, clockWidth, 37);
-            announcements.Location = new Point(Math.Max(Inset, ClientSize.Width - Inset - announcements.Width), QuotaHeadingTop);
-        }
-
-        private void UpdateClock()
-        {
-            string text = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " ›";
-            if (monitorClock.Text != text) monitorClock.Text = text;
-        }
-
-        internal void FocusClock()
-        {
-            monitorClock.Focus();
-        }
-
-        internal static string Percentage(double? value)
-        {
-            return value.HasValue ? value.Value.ToString("0", CultureInfo.CurrentCulture) + "%" : "—";
-        }
-
-        internal string FrameDisplay { get; private set; }
-        internal static string FrameRate(double? value)
-        {
-            if (!value.HasValue || !(value.Value > 0) || double.IsInfinity(value.Value)) return "—";
-            if (value.Value < 1) return "<1 FPS";
-            return Math.Floor(value.Value + 0.5).ToString("0", CultureInfo.CurrentCulture) + " FPS";
+            if (scale == next) return;
+            scale = next;
+            DisposeFonts();
+            title = PetTheme.Font(Pixels(21), FontStyle.Bold);
+            label = PetTheme.Font(Pixels(14), FontStyle.Bold);
+            value = new Font("Segoe UI", Pixels(17), FontStyle.Bold, GraphicsUnit.Pixel);
+            note = PetTheme.Font(Pixels(12), FontStyle.Regular);
+            FitContent();
         }
 
         internal static string QuotaTime(DateTimeOffset time)
@@ -773,100 +721,146 @@ namespace AnbyPet
         internal void UpdateReadings(PanelData readings)
         {
             data = readings;
-            UpdateClock();
-            FrameDisplay = FrameRate(data.Fps);
-            string description = "游戏帧率 " + (FrameDisplay == "—" ? "暂无读数" : FrameDisplay) + "\n鼠标电量 " + BatteryStatus;
-            if (data.MouseBattery.GetValueOrDefault().Charging) description += " 充电中";
-            if (AccessibleDescription != description) AccessibleDescription = description;
-            int codexRows = data.Codex == null ? 0 : data.Codex.Windows.Count;
-            int antigravityRows = data.Antigravity == null ? 0 : data.Antigravity.Windows.Count;
-            if (data.Providers.Codex && data.Codex != null && !string.IsNullOrWhiteSpace(data.CodexStatus))
-                codexRows++;
-            if (data.Providers.Antigravity && data.Antigravity != null && !string.IsNullOrWhiteSpace(data.AntigravityStatus))
-                antigravityRows++;
-            Height = 240 + 24 * (codexRows + antigravityRows) +
-                (data.StorageError == null ? 0 : 33);
+            FitContent();
+            var now = DateTimeOffset.UtcNow;
+            var description = new StringBuilder();
+            DescribeProvider(description, "Codex", data.Providers.Codex, data.CodexStatus, data.Codex, now);
+            DescribeProvider(description, "Antigravity", data.Providers.Antigravity, data.AntigravityStatus, data.Antigravity, now);
+            if (data.StorageError != null) description.AppendLine(data.StorageError);
+            string text = description.ToString();
+            if (AccessibleDescription != text) AccessibleDescription = text;
+        }
+
+        private void FitContent()
+        {
+            Height = Pixels(8) + Pixels(SectionHeight) + Pixels(CardGap) + Pixels(12) +
+                ProviderHeight(data.Providers.Codex, data.CodexStatus, data.Codex) +
+                ProviderHeight(data.Providers.Antigravity, data.AntigravityStatus, data.Antigravity) +
+                (data.StorageError != null ? Pixels(NoteHeight) : 0);
             Invalidate();
+        }
+
+        private int ProviderHeight(bool active, string pending, QuotaSnapshot snapshot)
+        {
+            int height = Pixels(ProviderHeaderHeight);
+            if (!active || snapshot == null) return height;
+            if (!string.IsNullOrWhiteSpace(pending)) height += Pixels(NoteHeight);
+            return height + snapshot.Windows.Count * Pixels(QuotaRowHeight) +
+                (snapshot.Windows.Count > 0 ? Pixels(CardBottom) : 0);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            int left = Inset, width = ClientSize.Width - 2 * left;
-            var header = new Rectangle(left, 12, width, 33);
-            Draw(g, "系统监测", title, Ink, header);
-
-            int fpsWidth = (width - CardGap) / 2;
-            var fpsCard = new Rectangle(left, 55, fpsWidth, 76);
-            var fps = MetricCard(g, fpsCard, "游戏帧率");
-            if (FrameDisplay != null && FrameDisplay != "—") Draw(g, FrameDisplay, number, Ink, fps);
-            else g.DrawIcon(idleAnby, new Rectangle(fps.X, fps.Y + 3, 42, 42));
-
-            var batteryCard = new Rectangle(fpsCard.Right + CardGap, fpsCard.Top,
-                width - fpsWidth - CardGap, fpsCard.Height);
-            var battery = MetricCard(g, batteryCard, "鼠标电量");
-            var mouse = data.MouseBattery.GetValueOrDefault();
-            Draw(g, BatteryStatus, mouse.Percent.HasValue ? number : heading,
-                mouse.Percent.HasValue ? Lime : Muted, battery);
-            if (mouse.Charging)
-                Draw(g, "充电中", small, Muted, new Rectangle(battery.X, battery.Bottom, battery.Width, 14));
-
-            int y = QuotaHeadingTop;
-            Section(g, "AI 额度", left, width, ref y);
-            Provider(g, "Codex", data.Providers.Codex, "会话快照", data.CodexStatus, data.Codex, left, width, ref y);
-            Provider(g, "Antigravity", data.Providers.Antigravity, "CLI 同步", data.AntigravityStatus, data.Antigravity, left, width, ref y);
+            int left = Pixels(Inset);
+            int width = Math.Max(1, ClientSize.Width - 2 * left);
+            int y = Pixels(8);
+            Draw(g, "AI 额度", title, Ink, new Rectangle(left, y, width, Pixels(SectionHeight)));
+            y += Pixels(SectionHeight);
+            var now = DateTimeOffset.UtcNow;
+            Provider(g, "Codex", data.Providers.Codex, data.CodexStatus, data.Codex, left, width, now, ref y);
+            y += Pixels(CardGap);
+            Provider(g, "Antigravity", data.Providers.Antigravity, data.AntigravityStatus, data.Antigravity, left, width, now, ref y);
             if (data.StorageError != null)
-                Draw(g, data.StorageError, small, Amber, new Rectangle(left, y + 9, width, 24));
+                Draw(g, data.StorageError, note, Amber, new Rectangle(left, y + Pixels(4), width, Pixels(NoteHeight)));
         }
 
-        private Rectangle MetricCard(Graphics g, Rectangle bounds, string label)
+        private void Provider(Graphics g, string name, bool active, string pending, QuotaSnapshot snapshot,
+            int left, int width, DateTimeOffset now, ref int y)
         {
-            using (var fill = new SolidBrush(Surface)) g.FillRectangle(fill, bounds);
-            Draw(g, label, small, Muted, new Rectangle(bounds.X + 9, bounds.Y + 8, bounds.Width - 18, 19));
-            return new Rectangle(bounds.X + 9, bounds.Y + 24, bounds.Width - 18, 36);
-        }
-
-        private void Section(Graphics g, string label, int left, int width, ref int y)
-        {
-            Draw(g, label, heading, Ink, new Rectangle(left, y, width, 23));
-            y += 26;
-            using (var pen = new Pen(Divider)) g.DrawLine(pen, left, y, left + width - 1, y);
-            y += 3;
-        }
-
-        private void Row(Graphics g, string label, string value, int left, int width, ref int y, Color? valueColor = null)
-        {
-            int rightWidth = Math.Min(width / 2 + 45, TextRenderer.MeasureText(g, value, small).Width + 4);
-            Draw(g, label, small, Muted, new Rectangle(left, y, width - rightWidth - 5, 24));
-            Draw(g, value, small, valueColor ?? Ink, new Rectangle(left + width - rightWidth, y, rightWidth, 24), true);
-            y += 24;
-        }
-
-        private void Provider(Graphics g, string name, bool active, string source, string pendingStatus, QuotaSnapshot snapshot,
-            int left, int width, ref int y)
-        {
-            string labelSource = snapshot != null && !string.IsNullOrWhiteSpace(snapshot.Source) ? snapshot.Source : source;
-            string waiting = string.IsNullOrWhiteSpace(pendingStatus) ? "等待额度" : pendingStatus;
-            string status = !active ? "未运行" : snapshot == null ? waiting :
-                labelSource + " · " + QuotaTime(snapshot.Captured);
-            Row(g, name, status, left, width, ref y, active && snapshot == null ? (Color?)Amber : Muted);
+            int height = ProviderHeight(active, pending, snapshot);
+            PetTheme.DrawCard(g, new Rectangle(left, y, width, height), Pixels(11), Surface, Divider);
+            int inset = Pixels(13);
+            int innerWidth = Math.Max(1, width - 2 * inset);
+            int x = left + inset;
+            int headingHeight = Pixels(ProviderHeaderHeight);
+            int dot = Pixels(6);
+            var stateColor = !active ? Muted : snapshot == null || !string.IsNullOrWhiteSpace(pending) ? Amber : Lime;
+            PetTheme.FillRounded(g, new Rectangle(x, y + (headingHeight - dot) / 2, dot, dot), dot, stateColor);
+            int nameInset = Pixels(13);
+            int nameWidth = Math.Min(innerWidth / 2, Pixels(124));
+            Draw(g, name, label, Ink, new Rectangle(x + nameInset, y, nameWidth - nameInset, headingHeight));
+            Draw(g, ProviderStatus(active, pending, snapshot), note, active && snapshot == null ? Amber : Muted,
+                new Rectangle(x + nameWidth, y, innerWidth - nameWidth, headingHeight), true);
+            y += headingHeight;
             if (!active || snapshot == null) return;
-            if (!string.IsNullOrWhiteSpace(pendingStatus))
-                Row(g, "旧读数 · 最近查询失败", pendingStatus, left + 10, width - 10, ref y, Amber);
+
+            if (!string.IsNullOrWhiteSpace(pending))
+            {
+                int noteHeight = Pixels(NoteHeight - 4);
+                PetTheme.FillRounded(g, new Rectangle(x, y, innerWidth, noteHeight), Pixels(5), PetTheme.Raised);
+                Draw(g, "旧读数 · " + pending, note, Amber,
+                    new Rectangle(x + Pixels(6), y, Math.Max(0, innerWidth - Pixels(12)), noteHeight));
+                y += Pixels(NoteHeight);
+            }
+
             foreach (var item in snapshot.Windows)
             {
-                var now = DateTimeOffset.UtcNow;
-                bool hasReset = item.Reset.HasValue && item.Reset.Value.Year > 1970;
-                bool expired = hasReset && item.Reset.Value <= now;
-                string value = expired ? "待更新" :
-                    item.RemainingPercent.HasValue ? "剩 " + Percentage(item.RemainingPercent) :
-                    "剩 " + item.RemainingAmount.GetValueOrDefault().ToString("0.##");
-                if (hasReset && !expired)
-                {
-                    var reset = item.Reset.Value.LocalDateTime;
-                    value += " · " + reset.ToString(reset.Date == DateTime.Today ? "HH:mm" : "MM/dd HH:mm") + " 重置";
-                }
-                Row(g, item.Name, value, left + 10, width - 10, ref y, Lime);
+                DrawQuota(g, item, x, y, innerWidth, now);
+                y += Pixels(QuotaRowHeight);
+            }
+            if (snapshot.Windows.Count > 0) y += Pixels(CardBottom);
+        }
+
+        private void DrawQuota(Graphics g, QuotaWindow quota, int x, int y, int width, DateTimeOffset now)
+        {
+            using (var divider = new Pen(Divider)) g.DrawLine(divider, x, y, x + width - 1, y);
+            string reset = ResetLabel(quota, now);
+            bool expired = HasExpired(quota, now);
+            string remaining = Remaining(quota, expired);
+            int valueWidth = Math.Min(width / 2, TextRenderer.MeasureText(g, remaining, value).Width + Pixels(4));
+            int lineHeight = Pixels(22);
+            int top = y + Pixels(3);
+            Draw(g, quota.Name, note, Ink, new Rectangle(x, top, width - valueWidth - Pixels(4), lineHeight));
+            Draw(g, remaining, value, expired ? Muted : Lime, new Rectangle(x + width - valueWidth, top, valueWidth, lineHeight), true);
+            int resetWidth = Math.Min(width / 2, Pixels(118));
+            if (!string.IsNullOrEmpty(reset))
+                Draw(g, reset, note, Muted, new Rectangle(x + width - resetWidth, y + Pixels(21), resetWidth, Pixels(17)), true);
+
+            if (expired || !quota.RemainingPercent.HasValue) return;
+            double percent = quota.RemainingPercent.Value;
+            if (double.IsNaN(percent) || double.IsInfinity(percent)) return;
+            int track = Math.Max(0, width - resetWidth - Pixels(10));
+            int filled = (int)Math.Round(track * Math.Min(100, Math.Max(0, percent)) / 100);
+            var meter = new Rectangle(x, y + Pixels(30), track, Pixels(4));
+            PetTheme.FillRounded(g, meter, Pixels(2), Divider);
+            meter.Width = filled;
+            PetTheme.FillRounded(g, meter, Pixels(2), Lime);
+        }
+
+        private static string ProviderStatus(bool active, string pending, QuotaSnapshot snapshot)
+        {
+            if (!active) return "未运行";
+            if (snapshot == null) return string.IsNullOrWhiteSpace(pending) ? "等待额度" : pending;
+            return (string.IsNullOrWhiteSpace(snapshot.Source) ? "采集于" : snapshot.Source + " ·") +
+                " " + QuotaTime(snapshot.Captured);
+        }
+
+        private static bool HasExpired(QuotaWindow quota, DateTimeOffset now)
+        {
+            return quota.Reset.HasValue && quota.Reset.Value.Year > 1970 && quota.Reset.Value <= now;
+        }
+
+        private static string ResetLabel(QuotaWindow quota, DateTimeOffset now)
+        {
+            return quota.Reset.HasValue && quota.Reset.Value > now ? QuotaTime(quota.Reset.Value) + " 重置" : "";
+        }
+
+        private static string Remaining(QuotaWindow quota, bool expired)
+        {
+            return expired ? "待更新" : PetQuotaDisplay.Amount(quota);
+        }
+
+        private static void DescribeProvider(StringBuilder description, string name, bool active, string pending,
+            QuotaSnapshot snapshot, DateTimeOffset now)
+        {
+            description.Append(name).Append(" · ").AppendLine(ProviderStatus(active, pending, snapshot));
+            if (!active || snapshot == null) return;
+            if (!string.IsNullOrWhiteSpace(pending)) description.Append("旧读数 · ").AppendLine(pending);
+            foreach (var quota in snapshot.Windows)
+            {
+                description.Append(quota.Name).Append(' ').Append(Remaining(quota, HasExpired(quota, now)));
+                description.Append(' ').AppendLine(ResetLabel(quota, now));
             }
         }
 
@@ -877,15 +871,17 @@ namespace AnbyPet
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
-            {
-                title.Dispose();
-                heading.Dispose();
-                number.Dispose();
-                small.Dispose();
-                idleAnby.Dispose();
-            }
+            if (disposing) DisposeFonts();
             base.Dispose(disposing);
+        }
+
+        private void DisposeFonts()
+        {
+            if (title == null) return;
+            title.Dispose();
+            label.Dispose();
+            value.Dispose();
+            note.Dispose();
         }
     }
 }

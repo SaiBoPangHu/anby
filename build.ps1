@@ -2,8 +2,8 @@ param([string]$OutputPath)
 
 $ErrorActionPreference = 'Stop'
 $projectPath = $PSScriptRoot
-$sourcesPath = Join-Path $PSScriptRoot 'src'
-$exePath = if ($OutputPath) { [IO.Path]::GetFullPath($OutputPath) } else { Join-Path $PSScriptRoot 'AnbyPet.exe' }
+$sourcesPath = Join-Path $projectPath 'src'
+$exePath = if ($OutputPath) { [IO.Path]::GetFullPath($OutputPath) } else { Join-Path $projectPath 'AnbyPet.exe' }
 $spritePath = Join-Path $projectPath 'anby-desktop-pet-v1.png'
 $petAssetsPath = Join-Path $projectPath 'assets'
 $petResources = @{
@@ -55,19 +55,13 @@ $petArguments = @(foreach ($assetName in $petResources.Keys) {
     }
     '/resource:{0},AnbyPet.{1}' -f $assetPath, $petResources[$assetName]
 })
-$capturePath = Join-Path $projectPath 'third_party\PresentMon\PresentMon-2.6.0-x64.exe'
-$captureNotice = Join-Path $projectPath 'third_party\PresentMon\LICENSE.txt'
-$captureDigest = 'B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF'
 $compilerPath = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compilerPath -PathType Leaf)) {
     throw 'The Windows .NET Framework x64 C# compiler was not found.'
 }
-if ((Get-FileHash -LiteralPath $capturePath).Hash -ne $captureDigest) {
-    throw 'PresentMon does not match the pinned official 2.6.0 release.'
-}
 
 Add-Type -AssemblyName System.Drawing
-$iconPath = Join-Path $PSScriptRoot ('.anby-icon-' + [guid]::NewGuid().ToString('N') + '.ico')
+$iconPath = Join-Path $projectPath ('.anby-icon-' + [guid]::NewGuid().ToString('N') + '.ico')
 $sprite = [System.Drawing.Bitmap]::new($spritePath)
 try {
     $layers = @(
@@ -109,11 +103,13 @@ try {
     } finally { $writer.Dispose() }
 
     $manifestPath = Join-Path $sourcesPath 'app.manifest'
-    $sources = @(Get-ChildItem -LiteralPath $sourcesPath -Filter '*.cs' -File | ForEach-Object FullName)
+    # Keep the prior monitor sources available to local and companion builds.
+    $monitorSources = @('AnbyGames.cs', 'FrameDiagnostics.cs', 'FrameRate.cs', 'MouseBattery.cs', 'SharedFrames.cs')
+    $sources = @(Get-ChildItem -LiteralPath $sourcesPath -Filter '*.cs' -File |
+        Where-Object { $_.Name -notin $monitorSources } | ForEach-Object FullName)
     & $compilerPath /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 `
         "/out:$exePath" "/win32manifest:$manifestPath" "/win32icon:$iconPath" `
         @petArguments "/resource:$iconPath,AnbyPet.Tray.ico" `
-        "/resource:$capturePath,AnbyPet.PresentMon.exe" "/resource:$captureNotice,AnbyPet.PresentMon.LICENSE.txt" `
         /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll `
         /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:System.Management.dll @sources
     if ($LASTEXITCODE -ne 0) { throw "Compilation failed with code $LASTEXITCODE." }

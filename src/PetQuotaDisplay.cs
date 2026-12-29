@@ -98,7 +98,7 @@ namespace AnbyPet
             return provider + " · " + window;
         }
 
-        private static string Amount(QuotaWindow window)
+        internal static string Amount(QuotaWindow window)
         {
             if (window.RemainingPercent.HasValue)
             {

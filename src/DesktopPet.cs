@@ -923,13 +923,25 @@ namespace AnbyPet
 
         private sealed class QuotaPopup : Form
         {
-            private const int HeaderHeight = 38;
-            private const int TaskLineHeight = 25;
-            private const int QuotaHeadingHeight = 30;
+            private const int PopupWidth = 316;
+            private const int Inset = 14;
+            private const int Radius = 12;
+            private const int HeaderHeight = 42;
+            private const int QuotaInset = 9;
+            private const int QuotaPadding = 4;
+            private const int SectionGap = 8;
+            private const int TaskHeadingHeight = 26;
+            private const int TaskLineHeight = 23;
+            private const int FooterHeight = 32;
             private AiTaskRow[] tasks = AiTaskMonitor.InitialRows;
             private FiveHourQuota[] rows = new FiveHourQuota[0];
             private double scale = 1;
             private bool pinned;
+
+            private string Shortcuts
+            {
+                get { return (pinned ? "左键取消固定" : "左键固定") + "  ·  右键查看周额度"; }
+            }
 
             internal QuotaPopup()
             {
@@ -959,20 +971,22 @@ namespace AnbyPet
             internal void ShowNear(Form owner, Rectangle ownerBounds, Rectangle work, double newScale,
                 AiTaskRow[] taskValues, FiveHourQuota[] values, bool fixedOpen)
             {
-                bool scaleChanged = scale != newScale;
-                scale = newScale;
                 tasks = taskValues;
                 rows = values;
                 pinned = fixedOpen;
-                AccessibleDescription = string.Join("\n", tasks.Select(task => task.Name + " " + task.Status)
-                    .Concat(rows.Select(row => row.Name + " " + row.Remaining + " " + row.Note)));
+                AccessibleDescription = string.Join("\n", rows.Select(row => row.Name + " " + row.Remaining + " " + row.Note)
+                    .Concat(tasks.Select(task => task.Name + " " + task.Status)).Concat(new[] { Shortcuts }));
+                int height = HeaderHeight + QuotaHeight + SectionGap + TaskHeadingHeight +
+                    tasks.Length * TaskLineHeight + FooterHeight;
+                double fittedScale = Math.Min(newScale, Math.Min((double)work.Width / PopupWidth, (double)work.Height / height));
+                bool scaleChanged = scale != fittedScale;
+                scale = fittedScale;
                 int gap = Pixels(8);
-                int height = Pixels(HeaderHeight) + tasks.Length * Pixels(TaskLineHeight) + Pixels(QuotaHeadingHeight) +
-                    rows.Sum(row => Pixels(RowHeight(row))) + Pixels(9);
-                var size = new Size(Math.Min(Pixels(288), work.Width), Math.Min(height, work.Height));
+                var size = new Size(Math.Min(Math.Max(1, Pixels(PopupWidth)), work.Width),
+                    Math.Min(Math.Max(1, Pixels(height)), work.Height));
                 if (scaleChanged || size != Size || Region == null)
                 {
-                    using (var outline = CardOutline(new Rectangle(Point.Empty, size)))
+                    using (var outline = PetTheme.RoundedRectangle(new Rectangle(Point.Empty, size), Pixels(Radius)))
                     {
                         var old = Region;
                         Region = new Region(outline);
@@ -998,86 +1012,99 @@ namespace AnbyPet
             {
                 base.OnPaint(e);
                 var paint = e.Graphics;
-                paint.SmoothingMode = SmoothingMode.AntiAlias;
-                int side = Pixels(13);
-                int width = ClientSize.Width - 2 * side;
-                if (width <= 0) return;
-                using (var outline = CardOutline(new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1)))
-                using (var border = new Pen(Board.Divider))
-                using (var accent = new SolidBrush(Board.Lime))
-                using (var track = new SolidBrush(Board.Surface))
-                using (var title = PopupFont(15, FontStyle.Bold))
+                int width = PopupWidth - 2 * Inset;
+                PetTheme.DrawCard(paint, ClientRectangle, Pixels(Radius), Board.Canvas, Board.Divider);
+                using (var title = PopupFont(17, FontStyle.Bold))
+                using (var section = PopupFont(13, FontStyle.Bold))
                 using (var name = PopupFont(13, FontStyle.Regular))
                 using (var note = PopupFont(11, FontStyle.Regular))
                 using (var amount = PopupFont(18, FontStyle.Bold))
                 {
-                    paint.DrawPath(border, outline);
-                    paint.FillRectangle(accent, side, Pixels(13), Pixels(3), Pixels(12));
-                    var header = new Rectangle(side + Pixels(10), 0, width - Pixels(10), Pixels(HeaderHeight));
-                    Board.Draw(paint, "任务状态", title, Board.Ink, header);
-                    if (pinned) Board.Draw(paint, "已固定", note, Board.Muted, header, true);
-                    paint.DrawLine(border, side, Pixels(HeaderHeight) - 1, side + width, Pixels(HeaderHeight) - 1);
+                    Board.Draw(paint, "5 小时额度", title, Board.Ink, Box(Inset, 1, width - 67, HeaderHeight - 1));
+                    if (pinned)
+                        Board.Draw(paint, "已固定", note, Board.Lime, Box(PopupWidth - Inset - 67, 1, 67, HeaderHeight - 1), true);
 
-                    int top = Pixels(HeaderHeight);
+                    PetTheme.FillRounded(paint, Box(Inset, HeaderHeight, width, QuotaHeight), Pixels(8), Board.Surface);
+                    int top = HeaderHeight + QuotaPadding;
+                    for (int index = 0; index < rows.Length; index++)
+                    {
+                        if (index != 0) DrawRule(paint, Inset + QuotaInset, top, width - 2 * QuotaInset);
+                        DrawQuota(paint, rows[index], top, name, note, amount);
+                        top += RowHeight(rows[index]);
+                    }
+
+                    top += QuotaPadding + SectionGap;
+                    Board.Draw(paint, "任务状态", section, Board.Ink, Box(Inset, top, width, TaskHeadingHeight));
+                    top += TaskHeadingHeight;
                     foreach (var task in tasks)
                     {
-                        int line = Pixels(TaskLineHeight);
-                        var taskArea = new Rectangle(side, top, width, line);
-                        Board.Draw(paint, task.Name, name, Board.Ink, taskArea);
-                        Board.Draw(paint, task.Status, name,
-                            task.Attention ? Board.Amber : task.Active ? Board.Lime : Board.Muted, taskArea, true);
-                        top += line;
+                        var statusColor = task.Attention ? Board.Amber : task.Active ? Board.Lime : Board.Muted;
+                        PetTheme.FillRounded(paint, Box(Inset, top + 8, 6, 6), Pixels(3),
+                            task.Active || task.Attention ? statusColor : Board.Divider);
+                        Board.Draw(paint, task.Name, name, Board.Ink, Box(Inset + 12, top, 87, TaskLineHeight));
+                        Board.Draw(paint, task.Status, note, statusColor, Box(Inset + 103, top, width - 103, TaskLineHeight), true);
+                        top += TaskLineHeight;
                     }
-                    paint.DrawLine(border, side, top, side + width, top);
-                    Board.Draw(paint, "5 小时额度", title, Board.Ink, new Rectangle(side, top, width, Pixels(QuotaHeadingHeight)));
-                    top += Pixels(QuotaHeadingHeight);
-                    foreach (var row in rows)
-                    {
-                        int rowHeight = Pixels(RowHeight(row));
-                        int valueWidth = Pixels(85);
-                        Board.Draw(paint, row.Name, name, Board.Ink,
-                            new Rectangle(side, top + Pixels(6), width - valueWidth, Pixels(22)));
-                        Board.Draw(paint, row.Remaining, row.Percent.HasValue ? amount : name,
-                            row.Percent.HasValue ? Board.Lime : Board.Muted,
-                            new Rectangle(side + width - valueWidth, top + Pixels(4), valueWidth, Pixels(26)), true);
-                        if (!string.IsNullOrEmpty(row.Note))
-                            Board.Draw(paint, row.Note, note, Board.Muted,
-                                new Rectangle(side, top + Pixels(28), width, Pixels(13)));
-                        if (row.Percent.HasValue)
-                        {
-                            int line = top + rowHeight - Pixels(4);
-                            paint.FillRectangle(track, side, line, width, Pixels(2));
-                            int fill = (int)Math.Round(width * Math.Max(0, Math.Min(100, row.Percent.Value)) / 100);
-                            paint.FillRectangle(accent, side, line, fill, Pixels(2));
-                        }
-                        top += rowHeight;
-                    }
+
+                    DrawRule(paint, Inset, top + 4, width);
+                    Board.Draw(paint, Shortcuts, note, Board.Muted, Box(Inset, top + 6, width, FooterHeight - 7));
                 }
             }
 
+            private int QuotaHeight { get { return 2 * QuotaPadding + rows.Sum(row => RowHeight(row)); } }
+
             private static int RowHeight(FiveHourQuota row)
             {
-                return row.Percent.HasValue ? 51 : string.IsNullOrEmpty(row.Note) ? 34 : 44;
+                int rowHeight = row.Percent.HasValue ? 35 : 27;
+                return string.IsNullOrEmpty(row.Note) ? rowHeight : rowHeight + 15;
             }
 
-            private int Pixels(int value) { return Scaled(value, scale); }
+            private void DrawQuota(Graphics paint, FiveHourQuota row, int top, Font name, Font note, Font amount)
+            {
+                int inset = Inset + QuotaInset;
+                int width = PopupWidth - 2 * inset;
+                var line = Box(inset, top, width, 26);
+                var numberFont = row.Percent.HasValue ? amount : name;
+                int valueWidth = Math.Min(line.Width / 2,
+                    TextRenderer.MeasureText(paint, row.Remaining, numberFont).Width + Pixels(4));
+                Board.Draw(paint, row.Name, name, Board.Ink, new Rectangle(line.Left, line.Top,
+                    Math.Max(0, line.Width - valueWidth - Pixels(5)), line.Height));
+                Board.Draw(paint, row.Remaining, numberFont, row.Percent.HasValue ? Board.Lime : Board.Muted,
+                    new Rectangle(line.Right - valueWidth, line.Top, valueWidth, line.Height), true);
+
+                if (row.Percent.HasValue)
+                {
+                    var rail = Box(inset, top + 28, width, 3);
+                    PetTheme.FillRounded(paint, rail, Pixels(2), Board.Divider);
+                    double percent = row.Percent.Value;
+                    if (percent > 0 && !double.IsInfinity(percent))
+                    {
+                        rail.Width = (int)Math.Round(rail.Width * Math.Min(100, percent) / 100);
+                        if (rail.Width > 0) PetTheme.FillRounded(paint, rail, Pixels(2), Board.Lime);
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(row.Note))
+                    Board.Draw(paint, row.Note, note, Board.Muted, Box(inset, top + (row.Percent.HasValue ? 34 : 24), width, 15));
+            }
+
+            private void DrawRule(Graphics paint, int left, int top, int width)
+            {
+                using (var pen = new Pen(Board.Divider))
+                    paint.DrawLine(pen, Pixels(left), Pixels(top), Pixels(left + width) - 1, Pixels(top));
+            }
 
             private Font PopupFont(int size, FontStyle style)
             {
-                return new Font("Segoe UI", (float)(size * scale), style, GraphicsUnit.Pixel);
+                return PetTheme.Font(Math.Max(1, Pixels(size)), style);
             }
 
-            private GraphicsPath CardOutline(Rectangle bounds)
+            private Rectangle Box(int x, int y, int width, int height)
             {
-                int arc = Math.Max(1, Math.Min(Pixels(24), Math.Min(bounds.Width, bounds.Height)));
-                var path = new GraphicsPath();
-                path.AddArc(bounds.Left, bounds.Top, arc, arc, 180, 90);
-                path.AddArc(bounds.Right - arc, bounds.Top, arc, arc, 270, 90);
-                path.AddArc(bounds.Right - arc, bounds.Bottom - arc, arc, arc, 0, 90);
-                path.AddArc(bounds.Left, bounds.Bottom - arc, arc, arc, 90, 90);
-                path.CloseFigure();
-                return path;
+                return Rectangle.FromLTRB(Pixels(x), Pixels(y), Pixels(x + width), Pixels(y + height));
             }
+
+            private int Pixels(int value) { return (int)Math.Round(value * scale, MidpointRounding.AwayFromZero); }
         }
 
         protected override void WndProc(ref Message message)

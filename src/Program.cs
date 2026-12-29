@@ -62,7 +62,7 @@ namespace AnbyPet
                 Application.SetCompatibleTextRenderingDefault(false);
                 using (var context = new TrayApp(exe, store, startedAtLogon))
                 {
-                    context.Start();
+                    context.ShowPet();
                     Application.Run(context);
                 }
                 return 0;
@@ -77,7 +77,6 @@ namespace AnbyPet
     {
         private const int QuietInterval = 5000;
         private const int OpenInterval = 1000;
-        private const int MouseBatteryInterval = 60000;
         private const int QuotaSpacing = 30000;
         private int quotaInterval;
         private static readonly TimeSpan ResetAnnouncementAge = TimeSpan.FromDays(2);
@@ -88,14 +87,11 @@ namespace AnbyPet
         private readonly Dashboard dashboard;
         private readonly NotifyIcon tray;
         private readonly ContextMenuStrip menu;
-        private readonly ContextMenuStrip applicationMenu;
-        private readonly PanelMenu petActionMenu, panelAnnouncementMenu;
+        private readonly PanelMenu applicationMenu, petActionMenu, panelAnnouncementMenu;
         private readonly ToolStripMenuItem startupMenu, petMenu;
         private readonly ToolStripMenuItem resetAnnouncementMenu;
         private readonly ControlWindow control;
         private readonly AiTaskMonitor aiTasks = new AiTaskMonitor();
-        private readonly FrameRateMonitor frameRate;
-        private readonly FrameDiagnostics frameDiagnostics;
         private readonly Timer timer;
         private readonly Timer fullscreenTimer;
         private readonly int ownProcess;
@@ -114,8 +110,8 @@ namespace AnbyPet
         private readonly HashSet<DesktopApp> appActions = new HashSet<DesktopApp>();
         private string codexIssue;
         private AntigravityReadResult antigravityAttempt;
-        private long nextProcesses, nextAiTasks, nextMouseBattery;
-        private bool disposed, monitoringVisible, mouseBatteryPending, aiTasksPending, autoPatrol;
+        private long nextProcesses, nextAiTasks;
+        private bool disposed, monitoringVisible, aiTasksPending, autoPatrol;
         private DesktopPet pet;
         private AiTaskToast taskToast;
         private readonly HashSet<string> dismissedWaiting = new HashSet<string>(StringComparer.Ordinal);
@@ -132,7 +128,7 @@ namespace AnbyPet
             using (var original = new Icon(stream))
                 icon = (Icon)original.Clone();
 
-            applicationMenu = new ContextMenuStrip { ShowImageMargin = false };
+            applicationMenu = new PanelMenu("应用管理");
             applicationMenu.Items.AddRange(ApplicationCommands());
             petActionMenu = new PanelMenu("桌宠动作") { ShowCheckMargin = true };
             Action updatePanelActions;
@@ -145,23 +141,22 @@ namespace AnbyPet
                 args.Cancel = false;
             };
             dashboard = new Dashboard(icon, applicationMenu, petActionMenu, panelAnnouncementMenu, PetBounds);
-            frameRate = new FrameRateMonitor(store);
-            frameDiagnostics = FrameDiagnostics.ForStartup(startedAtLogon);
             control = new ControlWindow(ShowPanel, ShowPet);
             startupMenu = new ToolStripMenuItem("登录时启动", null, delegate { ToggleStartup(); });
             petMenu = new ToolStripMenuItem("显示安比", null, delegate { TogglePet(); });
-            menu = new ContextMenuStrip();
-            menu.Items.Add(new ToolStripMenuItem("打开监测面板", null, delegate { ShowPanel(); }));
-            var applications = new ToolStripMenuItem("应用管理");
+            menu = new PanelMenu("安比桌宠") { ShowCheckMargin = true };
+            menu.Items.Add(new ToolStripMenuItem("打开安比面板", null, delegate { ShowPanel(); }));
+            var applications = PanelMenu.CreateGroup("应用管理");
             applications.DropDownItems.AddRange(ApplicationCommands());
-            menu.Items.Add(applications);
             menu.Items.Add(petMenu);
-            var motionMenu = new ToolStripMenuItem("桌宠动作");
+            var motionMenu = PanelMenu.CreateGroup("桌宠动作", true);
             Action updateTrayActions;
             motionMenu.DropDownItems.AddRange(PetActionCommands(false, out updateTrayActions));
             motionMenu.DropDownOpening += delegate { updateTrayActions(); };
             menu.Items.Add(motionMenu);
-            resetAnnouncementMenu = new ToolStripMenuItem("额度重置公告");
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(applications);
+            resetAnnouncementMenu = PanelMenu.CreateGroup("额度重置公告");
             resetAnnouncementMenu.DropDownItems.Add(new ToolStripMenuItem("正在检查公开公告…") { Enabled = false });
             resetAnnouncementMenu.DropDownOpening += delegate { PopulateResetAnnouncementMenu(resetAnnouncementMenu.DropDownItems); };
             menu.Items.Add(resetAnnouncementMenu);
@@ -189,7 +184,6 @@ namespace AnbyPet
             fullscreenTimer = new Timer { Interval = 1000 };
             fullscreenTimer.Tick += delegate { PlaceFullscreenWindows(); };
             dashboard.VisibleChanged += MonitorVisibilityChanged;
-            dashboard.MonitoringSuspended += SuspendFrames;
             QueueResetNotices(quotaResetAnnouncements.Latest, DateTimeOffset.UtcNow);
             timer.Start();
         }
@@ -284,15 +278,7 @@ namespace AnbyPet
             else ShowPet();
         }
 
-        internal void Start()
-        {
-            ShowPet();
-            if (frameDiagnostics == null) return;
-            dashboard.Open(readings, default(PetDisplays.Display), false);
-            Sample();
-        }
-
-        private void ShowPet()
+        internal void ShowPet()
         {
             if (disposed) return;
             if (pet == null || pet.IsDisposed)
@@ -323,7 +309,7 @@ namespace AnbyPet
             var previewPatrol = PetPreviewItem("预览桌面巡游", desktop => desktop.PreviewPatrol());
             var automatic = new ToolStripMenuItem("自动桌面巡游", null, delegate { ToggleAutoPatrol(); });
             var returnToLane = PetPreviewItem("回到任务栏上方", desktop => desktop.ReturnToPatrolLane());
-            var lounge = new ToolStripMenuItem("沙发动作预览");
+            var lounge = PanelMenu.CreateGroup("沙发动作预览");
             lounge.DropDownItems.AddRange(new ToolStripItem[]
             {
                 PetPreviewItem("落座回弹", desktop => desktop.PreviewLoungeAction(PetLoungeAction.Settle)),
@@ -333,23 +319,13 @@ namespace AnbyPet
                 PetPreviewItem("汉堡补给", desktop => desktop.PreviewLoungeAction(PetLoungeAction.Restock)),
                 PetPreviewItem("拉毯子打盹", desktop => desktop.PreviewLoungeAction(PetLoungeAction.Blanket))
             });
-            var vignettes = new ToolStripMenuItem("桌面演出");
+            var vignettes = PanelMenu.CreateGroup("桌面演出");
             vignettes.DropDownItems.AddRange(new ToolStripItem[]
             {
                 PetPreviewItem("轻型飞行器", desktop => desktop.PreviewVignette(PetVignetteKind.Plane)),
                 PetPreviewItem("空艇巡航", desktop => desktop.PreviewVignette(PetVignetteKind.Airship)),
                 PetPreviewItem("以骸遭遇", desktop => desktop.PreviewVignette(PetVignetteKind.Encounter))
             });
-            if (fromPanel)
-            {
-                foreach (var group in new[] { lounge, vignettes })
-                {
-                    group.DropDown.Renderer = petActionMenu.Renderer;
-                    group.DropDown.ForeColor = Board.Ink;
-                    group.DropDown.BackColor = Board.Canvas;
-                    ((ToolStripDropDownMenu)group.DropDown).ShowImageMargin = false;
-                }
-            }
             update = delegate
             {
                 automatic.Checked = autoPatrol;
@@ -461,8 +437,7 @@ namespace AnbyPet
         {
             if (disposed) return;
             if (pet != null) pet.CloseQuotaHint();
-            if (!dashboard.Visible) frameRate.RememberForeground();
-            dashboard.Open(readings, display, true);
+            dashboard.Open(readings, display);
             Sample();
         }
 
@@ -517,16 +492,10 @@ namespace AnbyPet
             }
         }
 
-        private void SuspendFrames()
-        {
-            readings.Fps = null;
-            frameRate.Release();
-        }
-
         private void Sample()
         {
             long time = clock.ElapsedMilliseconds;
-            bool panelOpen = dashboard.MonitoringVisible;
+            bool panelOpen = dashboard.Visible && dashboard.WindowState != FormWindowState.Minimized;
             int interval = QuotaInterval(panelOpen, pet != null && pet.Visible);
             if (interval != quotaInterval)
             {
@@ -535,8 +504,6 @@ namespace AnbyPet
                 antigravityCliPoll.Reschedule(time, interval, panelOpen);
                 if (panelOpen) nextProcesses = nextAiTasks = 0;
             }
-            AnbyShared.FrameSample frame;
-            readings.Fps = frameRate.Sample(dashboard.MonitoringVisible, out frame);
             if (time >= nextProcesses)
             {
                 var previous = readings.Providers;
@@ -565,9 +532,7 @@ namespace AnbyPet
             }
             SampleResetAnnouncements();
             ShowNextResetNotice(time);
-            if (dashboard.Visible) SampleMouseBattery(time);
             UpdateUi();
-            if (frameDiagnostics != null) frameDiagnostics.Record(frame, dashboard.MonitoringVisible, dashboard.FrameDisplay);
         }
 
         private async void SampleResetAnnouncements()
@@ -603,7 +568,7 @@ namespace AnbyPet
             var text = item.DateLabel + " · " + item.Scope;
             if (item.Reason.Length != 0) text += "\n" + item.Reason;
             ShowSystemNotice(15000, item.Provider + " · " + item.Kind + "公告",
-                text + "\n在监测面板「额度重置公告」查看 X 原帖", ToolTipIcon.Info, true);
+                text + "\n在安比面板「额度重置公告」查看 X 原帖", ToolTipIcon.Info, true);
             quotaResetAnnouncements.MarkNotified(item);
         }
 
@@ -649,19 +614,6 @@ namespace AnbyPet
             }
         }
 
-        private async void SampleMouseBattery(long time)
-        {
-            if (mouseBatteryPending || time < nextMouseBattery) return;
-            nextMouseBattery = time + MouseBatteryInterval;
-            mouseBatteryPending = true;
-            MouseBatteryReading reading;
-            try { reading = await Task.Run(() => MouseBattery.Read()); }
-            finally { mouseBatteryPending = false; }
-            if (disposed) return;
-            readings.MouseBattery = reading;
-            if (dashboard.Visible) dashboard.UpdateReadings(readings);
-        }
-
         private async void SampleAiTasks()
         {
             if (aiTasksPending) return;
@@ -685,7 +637,7 @@ namespace AnbyPet
                 readings.TaskRows = result.Rows;
                 nextProcesses = Math.Min(nextProcesses, clock.ElapsedMilliseconds +
                     AiTaskMonitor.ProcessIntervalMs(result.Rows,
-                        dashboard.MonitoringVisible));
+                        dashboard.Visible && dashboard.WindowState != FormWindowState.Minimized));
                 UpdateUi();
             }
             UpdateTaskToast(result.Notices, result.Waiting);
@@ -898,14 +850,12 @@ namespace AnbyPet
                 timer.Dispose();
                 fullscreenTimer.Dispose();
                 dashboard.VisibleChanged -= MonitorVisibilityChanged;
-                dashboard.MonitoringSuspended -= SuspendFrames;
                 tray.Visible = false;
                 tray.Dispose();
                 menu.Dispose();
                 applicationMenu.Dispose();
                 control.DestroyHandle();
                 if (taskToast != null) taskToast.Dispose();
-                frameRate.Dispose();
                 if (pet != null)
                 {
                     pet.VisibleChanged -= MonitorVisibilityChanged;
