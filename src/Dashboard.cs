@@ -37,6 +37,7 @@ namespace AnbyPet
         private Rectangle? returnBounds;
         private bool dragging, watchingMouse, showingClock;
         private int wheelRemainder;
+        private bool passiveOpening;
 
         internal Dashboard(Icon icon, ContextMenuStrip applicationMenu, PanelMenu petActionMenu,
             PanelMenu announcementMenu, Func<Rectangle> petBounds)
@@ -115,7 +116,8 @@ namespace AnbyPet
             return button;
         }
 
-        internal void Open(PanelData data, PetDisplays.Display display)
+        protected override bool ShowWithoutActivation { get { return passiveOpening || base.ShowWithoutActivation; } }
+        internal void Open(PanelData data, PetDisplays.Display display, bool activate = true)
         {
             SetClockPage(false);
             UpdateReadings(data);
@@ -137,9 +139,14 @@ namespace AnbyPet
                         if (fromPet) returnBounds = null;
                     }
                 }
-                if (!Visible) Show();
+                if (!Visible)
+                {
+                    passiveOpening = !activate;
+                    try { Show(); }
+                    finally { passiveOpening = false; }
+                }
             }
-            Activate();
+            if (activate) Activate();
         }
 
         internal void UpdateReadings(PanelData data)
@@ -151,6 +158,7 @@ namespace AnbyPet
         }
 
         internal bool MonitoringVisible { get { return viewport.Visible && WindowState != FormWindowState.Minimized; } }
+        internal string FrameDisplay { get { return board.FrameDisplay; } }
         internal event Action MonitoringSuspended;
 
         private void CheckMonitoring(object sender, EventArgs e)
@@ -748,9 +756,12 @@ namespace AnbyPet
             return value.HasValue ? value.Value.ToString("0", CultureInfo.CurrentCulture) + "%" : "—";
         }
 
+        internal string FrameDisplay { get; private set; }
         internal static string FrameRate(double? value)
         {
-            return value.HasValue ? value.Value.ToString("0", CultureInfo.CurrentCulture) + " FPS" : "—";
+            if (!value.HasValue || !(value.Value > 0) || double.IsInfinity(value.Value)) return "—";
+            if (value.Value < 1) return "<1 FPS";
+            return Math.Floor(value.Value + 0.5).ToString("0", CultureInfo.CurrentCulture) + " FPS";
         }
 
         internal static string QuotaTime(DateTimeOffset time)
@@ -763,7 +774,8 @@ namespace AnbyPet
         {
             data = readings;
             UpdateClock();
-            string description = "游戏帧率 " + (data.Fps.HasValue ? FrameRate(data.Fps) : "暂无读数") + "\n鼠标电量 " + BatteryStatus;
+            FrameDisplay = FrameRate(data.Fps);
+            string description = "游戏帧率 " + (FrameDisplay == "—" ? "暂无读数" : FrameDisplay) + "\n鼠标电量 " + BatteryStatus;
             if (data.MouseBattery.GetValueOrDefault().Charging) description += " 充电中";
             if (AccessibleDescription != description) AccessibleDescription = description;
             int codexRows = data.Codex == null ? 0 : data.Codex.Windows.Count;
@@ -787,7 +799,7 @@ namespace AnbyPet
             int fpsWidth = (width - CardGap) / 2;
             var fpsCard = new Rectangle(left, 55, fpsWidth, 76);
             var fps = MetricCard(g, fpsCard, "游戏帧率");
-            if (data.Fps.HasValue) Draw(g, FrameRate(data.Fps), number, Ink, fps);
+            if (FrameDisplay != null && FrameDisplay != "—") Draw(g, FrameDisplay, number, Ink, fps);
             else g.DrawIcon(idleAnby, new Rectangle(fps.X, fps.Y + 3, 42, 42));
 
             var batteryCard = new Rectangle(fpsCard.Right + CardGap, fpsCard.Top,

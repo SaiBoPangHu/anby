@@ -27,8 +27,9 @@ namespace AnbyPet
             frames = new SharedFrames(PrepareCollector, delegate { return store.CheckedDirectory(true, "fps"); });
         }
 
-        internal double? Sample(bool monitoringVisible)
+        internal double? Sample(bool monitoringVisible, out FrameSample sample)
         {
+            sample = null;
             RememberForeground();
             if (!monitoringVisible || sourcePid == 0 || !IsGame(sourcePid))
             {
@@ -36,7 +37,7 @@ namespace AnbyPet
                 return null;
             }
             requested = sourcePid;
-            var sample = frames.Poll(requested);
+            sample = frames.Poll(requested);
             return sample.Pid == requested && sample.Status == "ok" ? sample.Fps : null;
         }
 

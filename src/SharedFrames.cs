@@ -23,6 +23,9 @@ namespace AnbyShared
 
     internal sealed class FrameSample
     {
+        // The ETW consumer can flush several seconds of intervals in one block.
+        // A retained batch always keeps its original identity and publication time.
+        internal const int FreshMs = 2500;
         public int Pid;
         public string Status;
         public string Session;
@@ -64,12 +67,27 @@ namespace AnbyShared
                     }
                     changed.Set();
                 }
-                var s = latest;
-                if (s.Pid != pid) return new FrameSample(pid, pid == 0 ? "waiting" : "starting");
-                if (s.Status == "ok" && Math.Abs(FrameSample.Now - s.At) > 3500)
-                    return new FrameSample(pid, "stale") { Session = s.Session, At = s.At };
-                return s;
+                return ReadLatest(pid);
             }
+        }
+
+        // Network snapshots can read a freshly published batch between game checks.
+        // They must never start capture or extend a client's demand.
+        internal FrameSample ReadLatest(int pid)
+        {
+            var s = latest;
+            if (s.Pid != pid || pid != wanted) return new FrameSample(pid, pid == 0 ? "waiting" : "starting");
+            long now = FrameSample.Now;
+            if (s.Status == "ok" && (s.At < now - FrameSample.FreshMs || s.At > now + 1000))
+                return new FrameSample(pid, "stale") { Session = s.Session, At = s.At, Owner = s.Owner };
+            return s;
+        }
+
+        // Only a missed flush *after* a valid sample qualifies for a bounded retry.
+        internal static int RetryDelay(long tick, long lastData)
+        {
+            if (lastData < 0 || tick < lastData || tick - lastData >= FrameSample.FreshMs) return 0;
+            return (int)Math.Min(500, FrameSample.FreshMs - (tick - lastData));
         }
 
         private bool Wants(int pid)
@@ -187,7 +205,7 @@ namespace AnbyShared
                     sum += us;
                 }
                 if (sum < 1) continue;
-                if (n == seq) result.Fps = Math.Round(1000000.0 * count / sum, 1);
+                if (n == seq) result.Fps = 1000000.0 * count / sum;
                 batches.Add(new FrameBatch { Seq = n, At = at, Us = times });
             }
             result.Batches = batches.ToArray();
@@ -239,7 +257,7 @@ namespace AnbyShared
                     proc.BeginOutputReadLine();
                     proc.BeginErrorReadLine();
                     var since = Stopwatch.StartNew();
-                    long last = 0;
+                    long next = 1000, lastData = -1;
                     while (Wants(pid))
                     {
                         if (proc.HasExited)
@@ -248,12 +266,23 @@ namespace AnbyShared
                             Publish(pid, session, denied != 0 || proc.ExitCode == 5 ? 3 : 4, seq, null, write, v);
                             return;
                         }
-                        long due = 1000 - (since.ElapsedMilliseconds - last);
+                        long due = next - since.ElapsedMilliseconds;
                         if (due > 0) { changed.WaitOne((int)due); continue; }
-                        last = since.ElapsedMilliseconds;
+                        long tick = since.ElapsedMilliseconds;
                         var times = collector.Take();
-                        if (times != null) Publish(pid, session, 1, ++seq, times, write, v);
-                        else Publish(pid, session, last < 3000 ? 0 : 2, seq, null, write, v);
+                        next = tick + 1000;
+                        if (times != null)
+                        {
+                            lastData = tick;
+                            Publish(pid, session, 1, ++seq, times, write, v);
+                        }
+                        else
+                        {
+                            // No timestamp or sequence update while waiting. Consumers deduplicate the same batch.
+                            int retry = RetryDelay(tick, lastData);
+                            if (retry > 0) next = tick + retry;
+                            else Publish(pid, session, lastData < 0 && tick < 3000 ? 0 : 2, seq, null, write, v);
+                        }
                     }
                 }
                 finally

@@ -14,9 +14,9 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: AssemblyTitle("AnbyPet")]
 [assembly: AssemblyProduct("AnbyPet")]
 [assembly: AssemblyDescription("Windows tray monitor and desktop pet")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
-[assembly: AssemblyInformationalVersion("1.4.0")]
+[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyInformationalVersion("1.4.1")]
 
 namespace AnbyPet
 {
@@ -62,7 +62,7 @@ namespace AnbyPet
                 Application.SetCompatibleTextRenderingDefault(false);
                 using (var context = new TrayApp(exe, store, startedAtLogon))
                 {
-                    context.ShowPet();
+                    context.Start();
                     Application.Run(context);
                 }
                 return 0;
@@ -97,6 +97,7 @@ namespace AnbyPet
         private readonly ControlWindow control;
         private readonly AiTaskMonitor aiTasks = new AiTaskMonitor();
         private readonly FrameRateMonitor frameRate;
+        private readonly FrameDiagnostics frameDiagnostics;
         private readonly Timer timer;
         private readonly Timer fullscreenTimer;
         private readonly int ownProcess;
@@ -147,6 +148,7 @@ namespace AnbyPet
             };
             dashboard = new Dashboard(icon, applicationMenu, petActionMenu, panelAnnouncementMenu, PetBounds);
             frameRate = new FrameRateMonitor(store);
+            frameDiagnostics = FrameDiagnostics.ForStartup(startedAtLogon);
             control = new ControlWindow(ShowPanel, ShowPet);
             startupMenu = new ToolStripMenuItem("登录时启动", null, delegate { ToggleStartup(); });
             petMenu = new ToolStripMenuItem("显示安比", null, delegate { TogglePet(); });
@@ -284,7 +286,15 @@ namespace AnbyPet
             else ShowPet();
         }
 
-        internal void ShowPet()
+        internal void Start()
+        {
+            ShowPet();
+            if (frameDiagnostics == null) return;
+            dashboard.Open(readings, default(PetDisplays.Display), false);
+            Sample();
+        }
+
+        private void ShowPet()
         {
             if (disposed) return;
             if (pet == null || pet.IsDisposed)
@@ -454,7 +464,7 @@ namespace AnbyPet
             if (disposed) return;
             if (pet != null) pet.CloseQuotaHint();
             if (!dashboard.Visible) frameRate.RememberForeground();
-            dashboard.Open(readings, display);
+            dashboard.Open(readings, display, true);
             Sample();
         }
 
@@ -520,7 +530,8 @@ namespace AnbyPet
         private void Sample()
         {
             long time = clock.ElapsedMilliseconds;
-            readings.Fps = frameRate.Sample(dashboard.MonitoringVisible);
+            AnbyShared.FrameSample frame;
+            readings.Fps = frameRate.Sample(dashboard.MonitoringVisible, out frame);
             if (time >= nextProcesses)
             {
                 readings.Providers = ProviderProcesses.Read(antigravityCli.ActivePid, codexAccount.ActivePid);
@@ -542,6 +553,7 @@ namespace AnbyPet
             ShowNextResetNotice(time);
             if (dashboard.Visible) SampleMouseBattery(time);
             UpdateUi();
+            if (frameDiagnostics != null) frameDiagnostics.Record(frame, dashboard.MonitoringVisible, dashboard.FrameDisplay);
         }
 
         private async void SampleResetAnnouncements()
