@@ -14,9 +14,9 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: AssemblyTitle("AnbyPet")]
 [assembly: AssemblyProduct("AnbyPet")]
 [assembly: AssemblyDescription("Windows tray monitor and desktop pet")]
-[assembly: AssemblyVersion("1.4.2.0")]
-[assembly: AssemblyFileVersion("1.4.2.0")]
-[assembly: AssemblyInformationalVersion("1.4.2")]
+[assembly: AssemblyVersion("1.4.3.0")]
+[assembly: AssemblyFileVersion("1.4.3.0")]
+[assembly: AssemblyInformationalVersion("1.4.3")]
 
 namespace AnbyPet
 {
@@ -80,7 +80,6 @@ namespace AnbyPet
         private const int MouseBatteryInterval = 60000;
         private const int QuotaSpacing = 30000;
         private int quotaInterval;
-        private const int AntigravityRetryDelay = 15000;
         private static readonly TimeSpan ResetAnnouncementAge = TimeSpan.FromDays(2);
         private const string SettingsFile = "settings.json";
         private readonly string exe;
@@ -794,7 +793,7 @@ namespace AnbyPet
             if (!codexPoll.CanRead(time)) return;
             var executable = readings.Providers.CodexExecutable;
             var previous = codexPoll.Latest;
-            string issue = null;
+            string issue = "账号额度暂不可用";
             ReadQuota(codexPoll, time, quotaInterval,
                 delegate(CancellationToken token)
                 {
@@ -803,6 +802,8 @@ namespace AnbyPet
                 },
                 delegate
                 {
+                    // A local fallback may supply a reading but does not mean the CLI recovered.
+                    codexPoll.Finished(issue == null);
                     codexIssue = issue == null ? null : issue + " · " + Board.QuotaTime(DateTimeOffset.UtcNow);
                 });
         }
@@ -825,10 +826,7 @@ namespace AnbyPet
                         Error = AntigravityReadError.Unavailable,
                         Finished = DateTimeOffset.UtcNow
                     };
-                    if (antigravityAttempt.Snapshot != null)
-                        poll.ResetRetry();
-                    else if (antigravityAttempt.CanRetry)
-                        poll.ScheduleRetry(clock.ElapsedMilliseconds, AntigravityRetryDelay);
+                    poll.Finished(antigravityAttempt.Snapshot != null);
                 });
         }
 
@@ -928,8 +926,8 @@ namespace AnbyPet
             internal long LastAttempt = -1;
             internal CancellationTokenSource Request;
             internal QuotaSnapshot Latest;
-            private bool retryUsed;
-            private long retryDue;
+            private int failures;
+            private long retryAfter;
 
             internal bool CanRead(long now) { return Active && Request == null && now >= Next; }
 
@@ -937,21 +935,15 @@ namespace AnbyPet
             {
                 LastAttempt = now;
                 Next = now + interval;
-                retryDue = 0;
             }
 
-            internal void ScheduleRetry(long now, int delay)
+            // Space attempts by at least 1, 2, 4, then 8 minutes. The normal background
+            // cadence can be longer. Never start a second process just to retry.
+            internal void Finished(bool success)
             {
-                if (retryUsed || now + delay >= Next) return;
-                retryUsed = true;
-                retryDue = now + delay;
-                Next = retryDue;
-            }
-
-            internal void ResetRetry()
-            {
-                retryUsed = false;
-                retryDue = 0;
+                failures = success ? 0 : Math.Min(4, failures + 1);
+                retryAfter = success ? 0 : LastAttempt + (60000L << (failures - 1));
+                Next = Math.Max(Next, retryAfter);
             }
 
             internal void Reschedule(long now, int interval, bool refreshOnOpen)
@@ -959,7 +951,7 @@ namespace AnbyPet
                 if (!Active) return;
                 bool dueOnOpen = refreshOnOpen && Request == null && now - LastAttempt >= QuotaSpacing;
                 Next = LastAttempt < 0 || dueOnOpen ? now : LastAttempt + interval;
-                if (retryDue != 0) Next = retryDue;
+                Next = Math.Max(Next, retryAfter);
             }
 
             internal void Observe(bool active)
@@ -970,7 +962,8 @@ namespace AnbyPet
                 {
                     Latest = null;
                     LastAttempt = -1;
-                    ResetRetry();
+                    failures = 0;
+                    retryAfter = 0;
                     if (Request != null) Request.Cancel();
                 }
                 Next = 0;

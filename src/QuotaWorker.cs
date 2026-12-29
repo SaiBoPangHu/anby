@@ -44,7 +44,9 @@ namespace AnbyPet
                 }
                 if (ResumeThread(child.Thread) == uint.MaxValue) return Failure("resume");
                 uint exit;
-                if (WaitForSingleObject(child.Process, uint.MaxValue) != 0 || !GetExitCodeProcess(child.Process, out exit))
+                // If the parent exits abruptly, closing this job still bounds the quota tree's lifetime.
+                if (WaitForSingleObject(child.Process, AntigravityCli.TimeoutMs + 2000) != 0 ||
+                    !GetExitCodeProcess(child.Process, out exit))
                     return Failure("exit status");
                 return unchecked((int)exit);
             }

@@ -10,7 +10,7 @@ namespace AnbyPet
 {
     internal sealed class CodexAccount
     {
-        private const int TimeoutMs = 30000;
+        internal const int TimeoutMs = 10000;
         private const string Initialize = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":" +
             "{\"name\":\"anbypet\",\"title\":\"AnbyPet\",\"version\":\"1.0.0\"}}}";
         private const string Initialized = "{\"method\":\"initialized\"}";
@@ -48,12 +48,12 @@ namespace AnbyPet
                         }
                         var snapshot = CodexSnapshots.ReadAccountLimits(reply);
                         if (snapshot != null) issue = null;
-                        else if (elapsed.ElapsedMilliseconds >= TimeoutMs) issue = "账号查询超时";
                         return snapshot;
                     }
+                    catch (TimeoutException) { issue = "账号查询超时"; }
                     finally
                     {
-                        Stop(process);
+                        Stop(process, issue == null);
                         Volatile.Write(ref activePid, 0);
                     }
                 }
@@ -113,22 +113,23 @@ namespace AnbyPet
             {
                 cancel.ThrowIfCancellationRequested();
                 var line = output.ReadLineAsync();
-                if (!line.Wait(remaining, cancel) || line.Result == null) return null;
+                if (!line.Wait(remaining, cancel)) throw new TimeoutException();
+                if (line.Result == null) return null;
                 var reply = Json.Parse(line.Result);
                 if (Json.Number(reply, "id") == id &&
                     (Json.Value(reply, "result") != null || Json.Value(reply, "error") != null))
                     return reply;
             }
-            return null;
+            throw new TimeoutException();
         }
 
-        private static void Stop(Process process)
+        private static void Stop(Process process, bool success)
         {
             try { process.StandardInput.Close(); }
             catch (IOException) { }
             try
             {
-                if (process.WaitForExit(1000)) return;
+                if (process.WaitForExit(success ? 1000 : 250)) return;
                 process.Kill();
                 process.WaitForExit(1000);
             }

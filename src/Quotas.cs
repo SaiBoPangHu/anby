@@ -527,15 +527,6 @@ namespace AnbyPet
         internal DateTimeOffset Finished;
         internal int? ExitCode;
 
-        internal bool CanRetry
-        {
-            get
-            {
-                return Error == AntigravityReadError.Timeout || Error == AntigravityReadError.Connection ||
-                    Error == AntigravityReadError.Unavailable;
-            }
-        }
-
         internal string Message
         {
             get
@@ -560,9 +551,10 @@ namespace AnbyPet
     {
         internal const string RelativeExecutable = @"agy\bin\agy.exe";
         internal const string LastFailureFile = "antigravity-last-failure.json";
+        internal const int TimeoutMs = 20000;
         private const string UsageArguments =
             "--disable-slash-commands=false --settings \"{\\\"disableSlashCommands\\\":false,\\\"agentMode\\\":\\\"plan\\\"}\" " +
-            "--mode plan -p \"/usage\" --output-format json --print-timeout 40s";
+            "--mode plan -p \"/usage\" --output-format json --print-timeout 18s";
         private int activePid;
 
         internal int ActivePid
@@ -695,15 +687,24 @@ namespace AnbyPet
                         catch (IOException) { }
                         var outTask = process.StandardOutput.ReadToEndAsync();
                         var errTask = process.StandardError.ReadToEndAsync();
-                        if (!process.WaitForExit(45000))
+                        var elapsed = Stopwatch.StartNew();
+                        if (!process.WaitForExit(TimeoutMs))
                         {
                             TryKill(process);
+                            process.WaitForExit(500);
                             result.Error = AntigravityReadError.Timeout;
                             return null;
                         }
                         result.ExitCode = process.ExitCode;
-                        if (outTask.Wait(2000)) stdout = outTask.Result;
-                        if (errTask.Wait(2000)) stderr = errTask.Result;
+                        int left = Math.Max(0, TimeoutMs - (int)elapsed.ElapsedMilliseconds);
+                        if (!System.Threading.Tasks.Task.WaitAll(
+                            new System.Threading.Tasks.Task[] { outTask, errTask }, left, cancel))
+                        {
+                            result.Error = AntigravityReadError.Timeout;
+                            return null;
+                        }
+                        stdout = outTask.Result;
+                        stderr = errTask.Result;
                     }
                 }
             }
